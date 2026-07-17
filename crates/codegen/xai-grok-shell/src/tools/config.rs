@@ -210,6 +210,7 @@ impl ShellToolsetConfig {
             api_backend: Default::default(),
             auth_scheme: Default::default(),
             extra_headers: indexmap::IndexMap::new(),
+            extra_body: indexmap::IndexMap::new(),
             context_window: 256_000,
             client_version: None,
             reasoning_effort: None,

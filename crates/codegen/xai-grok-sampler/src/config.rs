@@ -60,6 +60,11 @@ pub struct SamplerConfig {
     /// the URL to derive headers; callers (the session) inject proxy auth
     /// and other access headers here before constructing the config.
     pub extra_headers: IndexMap<String, String>,
+    /// Extra top-level JSON body keys merged into chat_completions requests
+    /// verbatim (e.g. provider flags like `thinking`). Ignored by the
+    /// responses/messages backends.
+    #[serde(default)]
+    pub extra_body: IndexMap<String, serde_json::Value>,
     /// Total context window size in tokens. The sampler does not enforce
     /// it; it is informational metadata used by the session for compaction
     /// decisions.
@@ -140,6 +145,7 @@ impl Default for SamplerConfig {
             api_backend: ApiBackend::default(),
             auth_scheme: AuthScheme::default(),
             extra_headers: IndexMap::new(),
+            extra_body: IndexMap::new(),
             context_window: 0,
             force_http1: false,
             max_retries: None,

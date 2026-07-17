@@ -15,6 +15,7 @@
 use eventsource_stream::Eventsource;
 use futures_util::StreamExt;
 use futures_util::stream::BoxStream;
+use indexmap::IndexMap;
 use reqwest::header::{
     ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, USER_AGENT,
 };
@@ -316,6 +317,7 @@ struct ClientDefaults {
     auth_scheme: AuthScheme,
     stream_tool_calls: bool,
     doom_loop_recovery: Option<xai_grok_sampling_types::DoomLoopRecoveryPolicy>,
+    extra_body: IndexMap<String, serde_json::Value>,
 }
 
 // =============================================================================
@@ -528,6 +530,7 @@ impl SamplingClient {
             auth_scheme: config.auth_scheme,
             stream_tool_calls: config.stream_tool_calls,
             doom_loop_recovery: config.doom_loop_recovery,
+            extra_body: config.extra_body,
         };
 
         Ok(Self {
@@ -790,6 +793,15 @@ impl SamplingClient {
 
         if request.top_p.is_none() {
             request.top_p = self.defaults.top_p;
+        }
+
+        // Config-level extra body keys fill in only keys the request did
+        // not set itself, mirroring the scalar defaults above.
+        for (key, value) in &self.defaults.extra_body {
+            request
+                .extra_body
+                .entry(key.clone())
+                .or_insert_with(|| value.clone());
         }
 
         Ok(request)
@@ -2024,6 +2036,7 @@ mod tests {
             api_backend: ApiBackend::ChatCompletions,
             auth_scheme: AuthScheme::Bearer,
             extra_headers: IndexMap::new(),
+            extra_body: IndexMap::new(),
             context_window: 8192,
             force_http1: false,
             max_retries: None,
@@ -2064,6 +2077,7 @@ mod tests {
             search_parameters: None,
             response_format: None,
             reasoning_effort: None,
+            extra_body: IndexMap::new(),
             x_grok_conv_id: None,
             x_grok_req_id: None,
             x_grok_session_id: None,
@@ -2107,6 +2121,79 @@ mod tests {
 
         assert!(obj.get("max_tokens").is_none());
         assert!(obj.get("tools").is_none());
+    }
+
+    /// `extra_body` keys must land at the top level of the wire JSON, both
+    /// for the plain request (non-streaming path) and through the
+    /// double-flattened streaming wrapper.
+    #[test]
+    fn chat_completion_request_flattens_extra_body() {
+        let mut request = ChatCompletionRequest::new("test-model", vec![]);
+        request.extra_body.insert(
+            "thinking".to_string(),
+            serde_json::json!({ "type": "disabled" }),
+        );
+
+        let obj = serde_json::to_value(&request).unwrap();
+        assert_eq!(
+            obj.get("thinking"),
+            Some(&serde_json::json!({ "type": "disabled" })),
+            "extra_body key must serialize at the top level"
+        );
+        assert!(
+            obj.get("extra_body").is_none(),
+            "the extra_body field itself must be flattened away"
+        );
+
+        let wrapper = StreamingChatRequest {
+            inner: &request,
+            stream: true,
+            stream_options: StreamOptions {
+                include_usage: true,
+            },
+        };
+        let obj = serde_json::to_value(&wrapper).unwrap();
+        assert_eq!(
+            obj.get("thinking"),
+            Some(&serde_json::json!({ "type": "disabled" })),
+            "extra_body must survive the streaming wrapper's nested flatten"
+        );
+        assert_eq!(obj.get("stream").and_then(|v| v.as_bool()), Some(true));
+
+        // An empty map must not emit anything (e.g. no `"extra_body": {}`).
+        let empty = ChatCompletionRequest::new("test-model", vec![]);
+        let obj = serde_json::to_value(&empty).unwrap();
+        assert!(obj.get("extra_body").is_none());
+    }
+
+    /// Config-level `extra_body` keys are merged into every chat_completions
+    /// request by `apply_defaults`; keys set directly on the request win.
+    #[test]
+    fn apply_defaults_merges_extra_body_request_keys_win() {
+        let mut config = minimal_config();
+        config.extra_body.insert(
+            "thinking".to_string(),
+            serde_json::json!({ "type": "disabled" }),
+        );
+        config
+            .extra_body
+            .insert("custom".to_string(), serde_json::json!(1));
+        let client = SamplingClient::new(config).unwrap();
+
+        let mut request = ChatCompletionRequest::new("test-model", vec![]);
+        request
+            .extra_body
+            .insert("custom".to_string(), serde_json::json!(2));
+        let merged = client.apply_defaults(request).unwrap();
+        assert_eq!(
+            merged.extra_body.get("thinking"),
+            Some(&serde_json::json!({ "type": "disabled" }))
+        );
+        assert_eq!(
+            merged.extra_body.get("custom"),
+            Some(&serde_json::json!(2)),
+            "a request-level key must not be overwritten by the config default"
+        );
     }
 
     #[test]

@@ -513,6 +513,9 @@ mod tests {
             extra_headers: [("x-team".to_owned(), "codegen".to_owned())]
                 .into_iter()
                 .collect(),
+            extra_body: [("thinking".to_owned(), serde_json::json!({ "type": "disabled" }))]
+                .into_iter()
+                .collect(),
             context_window: Some(200_000),
             auto_compact_threshold_percent: Some(80),
             system_prompt_label: Some("label".into()),

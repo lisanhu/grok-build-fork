@@ -3583,6 +3583,10 @@ pub struct ConfigModelOverride {
     pub api_backend: Option<ApiBackend>,
     #[serde(default)]
     pub extra_headers: IndexMap<String, String>,
+    /// Extra top-level JSON body keys merged into chat_completions requests
+    /// verbatim. Example: `extra_body = { thinking = { type = "disabled" } }`.
+    #[serde(default)]
+    pub extra_body: IndexMap<String, serde_json::Value>,
     pub context_window: Option<u64>,
     /// Per-model auto-compact threshold override (0-100) from `[model.<id>]`.
     /// Read directly by `resolve_auto_compact_threshold_percent`; intentionally
@@ -3646,6 +3650,9 @@ impl ConfigModelOverride {
         }
         if !self.extra_headers.is_empty() {
             entry.info.extra_headers = self.extra_headers.clone();
+        }
+        if !self.extra_body.is_empty() {
+            entry.info.extra_body = self.extra_body.clone();
         }
         if let Some(cw) = self.context_window.and_then(NonZeroU64::new) {
             entry.info.context_window = cw;
@@ -3733,6 +3740,10 @@ pub struct ModelInfo {
     pub api_backend: ApiBackend,
     pub auth_scheme: AuthScheme,
     pub extra_headers: IndexMap<String, String>,
+    /// Extra top-level JSON body keys merged into chat_completions requests
+    /// verbatim (from `[model.<id>] extra_body`).
+    #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
+    pub extra_body: IndexMap<String, serde_json::Value>,
     pub context_window: NonZeroU64,
     /// Per-model auto-compact threshold (0-100). `None` defers to the
     /// global / default tiers in `resolve_auto_compact_threshold_percent`.
@@ -3798,6 +3809,7 @@ impl ModelInfo {
             api_backend: ApiBackend::default(),
             auth_scheme: Default::default(),
             extra_headers: IndexMap::new(),
+            extra_body: IndexMap::new(),
             context_window: NonZeroU64::new(200_000).unwrap(),
             auto_compact_threshold_percent: None,
             system_prompt_label: None,
@@ -3833,6 +3845,7 @@ impl ModelInfo {
             api_backend: entry.api_backend.clone(),
             auth_scheme: entry.auth_scheme.unwrap_or_default(),
             extra_headers: entry.extra_headers.clone(),
+            extra_body: IndexMap::new(),
             context_window: entry.context_window,
             auto_compact_threshold_percent: entry.auto_compact_threshold_percent,
             system_prompt_label: entry.system_prompt_label.clone(),
@@ -4516,6 +4529,7 @@ pub fn resolve_aux_model_sampling_config(
                 api_backend: ApiBackend::Responses,
                 auth_scheme: Default::default(),
                 extra_headers: IndexMap::new(),
+                extra_body: IndexMap::new(),
                 context_window: NonZeroU64::new(200_000).unwrap(),
                 auto_compact_threshold_percent: None,
                 system_prompt_label: None,
@@ -4644,6 +4658,7 @@ pub fn sampling_config_for_model(
         api_backend,
         auth_scheme: credentials.auth_scheme,
         extra_headers,
+        extra_body: info.extra_body.clone(),
         context_window: info.context_window.get(),
         client_version,
         reasoning_effort: info.reasoning_effort,
@@ -4738,6 +4753,7 @@ fn resolve_hidden_default_web_search_sampling_config(
             api_backend: ApiBackend::Responses,
             auth_scheme: Default::default(),
             extra_headers: IndexMap::new(),
+            extra_body: IndexMap::new(),
             context_window: NonZeroU64::new(200_000).unwrap(),
             auto_compact_threshold_percent: None,
             system_prompt_label: None,
@@ -5373,6 +5389,34 @@ reasoning_effort = "low"
         assert_eq!(model.info.base_url, "https://api.example.com/v1");
         assert_eq!(model.api_key, Some("sk-test-key-12345".to_string()));
     }
+    #[test]
+    fn parses_model_extra_body_into_sampling_config() {
+        let raw_config: toml::Value = toml::from_str(
+            r#"
+            [model.kimi-for-coding]
+            model = "kimi-for-coding"
+            base_url = "https://api.kimi.com/coding/v1"
+            context_window = 200000
+            api_key = "sk-test-key"
+            extra_body = { thinking = { type = "disabled" } }
+            "#,
+        )
+        .unwrap();
+        let cfg = Config::new_from_toml_cfg(&raw_config).expect("config should parse");
+        let resolved = resolve_model_list(&cfg, None);
+        let model = resolved.get("kimi-for-coding").expect("model should exist");
+        assert_eq!(
+            model.info.extra_body.get("thinking"),
+            Some(&serde_json::json!({ "type": "disabled" })),
+            "[model.<id>] extra_body must land on ModelInfo"
+        );
+        let sampler = resolve_sampling(model, None);
+        assert_eq!(
+            sampler.extra_body.get("thinking"),
+            Some(&serde_json::json!({ "type": "disabled" })),
+            "ModelInfo extra_body must flow into SamplerConfig"
+        );
+    }
     fn test_model_entry(
         model: &str,
         base_url: &str,
@@ -5394,6 +5438,7 @@ reasoning_effort = "low"
                 api_backend: ApiBackend::default(),
                 auth_scheme: Default::default(),
                 extra_headers: IndexMap::new(),
+                extra_body: IndexMap::new(),
                 context_window: NonZeroU64::new(200_000).unwrap(),
                 auto_compact_threshold_percent: None,
                 system_prompt_label: None,
@@ -10588,6 +10633,7 @@ default = "grok-4.5"
                 api_backend,
                 auth_scheme: Default::default(),
                 extra_headers: IndexMap::new(),
+                extra_body: IndexMap::new(),
                 context_window: NonZeroU64::new(context_window).unwrap(),
                 use_concise: false,
                 agent_type: default_agent_type(),

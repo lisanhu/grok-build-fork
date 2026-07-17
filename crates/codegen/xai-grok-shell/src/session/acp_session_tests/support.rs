@@ -180,6 +180,7 @@ pub(crate) async fn create_test_actor_ex(
             top_p: None,
             api_backend: Default::default(),
             extra_headers: Default::default(),
+            extra_body: Default::default(),
             context_window: std::num::NonZeroU64::new(context_window)
                 .expect("test context_window must be non-zero"),
             reasoning_effort: None,

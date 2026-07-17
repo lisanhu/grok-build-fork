@@ -42,6 +42,7 @@ pub fn test_sampler_config(
             .iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect(),
+        extra_body: indexmap::IndexMap::new(),
         context_window: 256_000,
         client_version: None,
         force_http1: false,

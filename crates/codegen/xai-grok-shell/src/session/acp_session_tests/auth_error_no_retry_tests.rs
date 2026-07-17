@@ -935,6 +935,7 @@ async fn set_session_model_invalidates_byok_memo_for_same_model_id() {
                 api_backend: crate::sampling::ApiBackend::ChatCompletions,
                 auth_scheme: Default::default(),
                 extra_headers: Default::default(),
+                extra_body: Default::default(),
                 context_window: 256_000,
                 client_version: None,
                 force_http1: false,

@@ -273,6 +273,7 @@ mod tests {
             top_p: None,
             api_backend: Default::default(),
             extra_headers: Default::default(),
+            extra_body: Default::default(),
             context_window: std::num::NonZeroU64::new(128_000).unwrap(),
             reasoning_effort: None,
             stream_tool_calls: None,

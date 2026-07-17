@@ -1,3 +1,4 @@
+use indexmap::IndexMap;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use std::num::NonZeroU64;
@@ -88,6 +89,12 @@ pub struct ChatCompletionRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<ReasoningEffort>,
 
+    /// Extra top-level keys merged into the request JSON verbatim
+    /// (chat_completions backend only). Keys must not collide with the
+    /// standard fields above; duplicates are not checked.
+    #[serde(default, skip_serializing_if = "IndexMap::is_empty", flatten)]
+    pub extra_body: IndexMap<String, Value>,
+
     /// custom headers
     #[serde(skip)]
     pub x_grok_conv_id: Option<String>,
@@ -127,6 +134,7 @@ impl ChatCompletionRequest {
             search_parameters: None,
             response_format: None,
             reasoning_effort: None,
+            extra_body: IndexMap::new(),
             x_grok_conv_id: None,
             x_grok_req_id: None,
             x_grok_session_id: None,
@@ -153,6 +161,7 @@ impl ChatCompletionRequest {
             search_parameters: None,
             response_format: None,
             reasoning_effort: None,
+            extra_body: IndexMap::new(),
             x_grok_conv_id: None,
             x_grok_req_id: None,
             x_grok_session_id: None,
@@ -1043,6 +1052,10 @@ pub struct SamplingConfig {
     /// Extra headers to send with requests (e.g., for BYOK scenarios).
     #[serde(default, skip_serializing_if = "indexmap::IndexMap::is_empty")]
     pub extra_headers: indexmap::IndexMap<String, String>,
+    /// Extra top-level JSON body keys merged into chat_completions requests
+    /// verbatim (see [`ChatCompletionRequest::extra_body`]).
+    #[serde(default, skip_serializing_if = "indexmap::IndexMap::is_empty")]
+    pub extra_body: indexmap::IndexMap<String, Value>,
     /// Total context window size in tokens. Used for auto-compact thresholds.
     pub context_window: NonZeroU64,
     /// Reasoning effort level for reasoning models.

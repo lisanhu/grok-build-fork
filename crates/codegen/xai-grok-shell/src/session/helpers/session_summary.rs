@@ -112,7 +112,9 @@ Just generate the session_title and nothing else"#,
         }),
     }])
     .with_max_output_tokens(100)
-    .with_temperature(1.0)
+    // No explicit temperature: fall back to the model's configured temperature
+    // (SamplerConfig default). Hardcoding 1.0 here breaks providers that pin
+    // a specific temperature (e.g. Kimi's K2.6 requires 0.6).
     .with_tool_choice(ConversationToolChoice::Function("session_title".to_owned()));
 
     match client.conversation_collect(request).await {

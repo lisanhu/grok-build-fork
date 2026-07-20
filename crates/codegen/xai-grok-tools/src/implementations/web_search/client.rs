@@ -3,6 +3,38 @@ use crate::attribution::{SharedAttributionCallback, ToolConsumer};
 use crate::types::SharedApiKeyProvider;
 use async_openai::types::responses as rs;
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
+
+/// Wire protocol used for the upstream search call.
+///
+/// The default is the OpenAI Responses API (`POST {base_url}/responses`).
+/// Kimi/Moonshot endpoints have no `/responses`; they execute server-side
+/// web search through the Anthropic Messages API
+/// (`POST {base_url}/messages` with a `web_search_20250305` server tool).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SearchProtocol {
+    Responses,
+    AnthropicMessages,
+}
+
+impl SearchProtocol {
+    /// `GROK_WEB_SEARCH_PROTOCOL` = `responses` | `anthropic` wins;
+    /// otherwise auto-detect Kimi/Moonshot hosts.
+    fn resolve(base_url: &str) -> Self {
+        if let Ok(v) = std::env::var("GROK_WEB_SEARCH_PROTOCOL") {
+            match v.trim().to_ascii_lowercase().as_str() {
+                "responses" => return Self::Responses,
+                "anthropic" | "anthropic-messages" => return Self::AnthropicMessages,
+                _ => {}
+            }
+        }
+        if base_url.contains("api.kimi.com") || base_url.contains("moonshot") {
+            Self::AnthropicMessages
+        } else {
+            Self::Responses
+        }
+    }
+}
+
 /// A minimal, purpose-built HTTP client for calling the Responses API
 /// with web search capability.
 #[derive(Clone)]
@@ -10,6 +42,7 @@ pub struct WebSearchClient {
     http: reqwest::Client,
     base_url: String,
     model: String,
+    protocol: SearchProtocol,
     api_key_provider: Option<SharedApiKeyProvider>,
     /// Optional 401-attribution hook. Callers can wire this so a 401
     /// from the Responses API emits an `auth_401_attribution` event
@@ -77,6 +110,7 @@ impl WebSearchClient {
             http,
             base_url: base_url.clone(),
             model: model.clone(),
+            protocol: SearchProtocol::resolve(base_url),
             api_key_provider,
             attribution_callback: None,
         })
@@ -109,6 +143,17 @@ impl WebSearchClient {
         query: &str,
         allowed_domains: Option<Vec<String>>,
     ) -> Result<(String, Vec<String>), xai_tool_runtime::ToolError> {
+        if self.protocol == SearchProtocol::AnthropicMessages {
+            let (content, pairs) = self.search_anthropic(query, allowed_domains).await?;
+            let mut seen = std::collections::HashSet::new();
+            let mut citations = Vec::new();
+            for (_title, url) in pairs {
+                if seen.insert(url.clone()) {
+                    citations.push(url);
+                }
+            }
+            return Ok((content, citations));
+        }
         let web_search = rs::WebSearchToolArgs::default()
             .filters(rs::WebSearchToolFilters { allowed_domains })
             .build()
@@ -197,6 +242,9 @@ impl WebSearchClient {
         query: &str,
         allowed_domains: Option<Vec<String>>,
     ) -> Result<(String, Vec<(String, String)>), xai_tool_runtime::ToolError> {
+        if self.protocol == SearchProtocol::AnthropicMessages {
+            return self.search_anthropic(query, allowed_domains).await;
+        }
         let web_search = rs::WebSearchToolArgs::default()
             .filters(rs::WebSearchToolFilters { allowed_domains })
             .build()
@@ -273,6 +321,135 @@ impl WebSearchClient {
         let pairs = extract_citation_pairs(&response_obj);
         Ok((content, pairs))
     }
+    /// Perform a web search via the Anthropic Messages API (`POST
+    /// `{base_url}/messages`) with the `web_search_20250305` server-side tool.
+    /// Used for Kimi/Moonshot endpoints, which execute the search upstream and
+    /// inline `web_search_tool_result` blocks in the response.
+    ///
+    /// Returns `(content, citations_with_titles)`, same contract as
+    /// [`Self::search_with_titles`]. Kimi's "Search results for query: …"
+    /// preamble text block is stripped.
+    async fn search_anthropic(
+        &self,
+        query: &str,
+        allowed_domains: Option<Vec<String>>,
+    ) -> Result<(String, Vec<(String, String)>), xai_tool_runtime::ToolError> {
+        let err = |msg: String| {
+            xai_tool_runtime::ToolError::execution(
+                xai_tool_protocol::ToolId::new("web_search").expect("valid"),
+                msg,
+            )
+        };
+        let mut tool = serde_json::json!({
+            "type": "web_search_20250305",
+            "name": "web_search",
+            "max_uses": 5,
+        });
+        if let Some(domains) = allowed_domains {
+            tool["allowed_domains"] = serde_json::json!(domains);
+        }
+        let request = serde_json::json!({
+            "model": self.model,
+            "max_tokens": 8192,
+            "messages": [{ "role": "user", "content": query }],
+            "tools": [tool],
+        });
+        let url = format!("{}/messages", self.base_url.trim_end_matches('/'));
+        let sent_bearer = self.current_bearer().await;
+        let mut req = self
+            .http
+            .post(&url)
+            .header("anthropic-version", "2023-06-01")
+            .json(&request);
+        if let Some(ref key) = sent_bearer {
+            req = req.header(AUTHORIZATION, format!("Bearer {key}"));
+        }
+        let response = req
+            .send()
+            .await
+            .map_err(|e| err(format!("HTTP request failed: {e}")))?;
+        let status = response.status();
+        if status == reqwest::StatusCode::UNAUTHORIZED {
+            self.record_401_attribution(sent_bearer.as_deref());
+            let body = response
+                .text()
+                .await
+                .unwrap_or_else(|_| "Failed to read error body".to_string());
+            return Err(xai_tool_runtime::ToolError::unauthorized(format!(
+                "Messages API returned 401 Unauthorized: {body}"
+            ))
+            .with_details(serde_json::json!({ "tool_id" : "web_search", "status" : 401, })));
+        }
+        if !status.is_success() {
+            let body = response
+                .text()
+                .await
+                .unwrap_or_else(|_| "Failed to read error body".to_string());
+            return Err(err(format!("Messages API returned {status}: {body}")));
+        }
+        let bytes = response
+            .bytes()
+            .await
+            .map_err(|e| err(format!("Failed to read response body: {e}")))?;
+        let response_obj: AnthropicResponse = serde_json::from_slice(&bytes)
+            .map_err(|e| err(format!("Failed to parse response: {e}")))?;
+        let mut texts: Vec<String> = Vec::new();
+        let mut pairs: Vec<(String, String)> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for block in response_obj.content {
+            match block {
+                AnthropicBlock::Text { text } => {
+                    if !text.starts_with("Search results for query:") {
+                        texts.push(text);
+                    }
+                }
+                AnthropicBlock::WebSearchToolResult { content } => {
+                    for item in content {
+                        if let Some(url) = item.url {
+                            if !url.is_empty() && seen.insert(url.clone()) {
+                                pairs.push((item.title.unwrap_or_default(), url));
+                            }
+                        }
+                    }
+                }
+                AnthropicBlock::Other => {}
+            }
+        }
+        let content = {
+            let joined = texts.join("\n\n");
+            let trimmed = joined.trim();
+            if trimmed.is_empty() {
+                "No search results found.".to_string()
+            } else {
+                trimmed.to_string()
+            }
+        };
+        Ok((content, pairs))
+    }
+}
+/// Minimal Anthropic Messages response shape for web search parsing.
+#[derive(serde::Deserialize)]
+struct AnthropicResponse {
+    #[serde(default)]
+    content: Vec<AnthropicBlock>,
+}
+#[derive(serde::Deserialize)]
+#[serde(tag = "type")]
+enum AnthropicBlock {
+    #[serde(rename = "text")]
+    Text { text: String },
+    #[serde(rename = "web_search_tool_result")]
+    WebSearchToolResult {
+        #[serde(default)]
+        content: Vec<AnthropicSearchResult>,
+    },
+    #[serde(other)]
+    Other,
+}
+#[derive(serde::Deserialize)]
+struct AnthropicSearchResult {
+    url: Option<String>,
+    title: Option<String>,
 }
 /// Extract citation URLs from the Response output items.
 /// The async-openai crate doesn't provide a helper for this, and the `url` field
@@ -586,5 +763,100 @@ mod tests {
         ));
         let citations = extract_citations(&response);
         assert!(citations.is_empty());
+    }
+    #[test]
+    fn protocol_auto_detects_kimi_host() {
+        assert_eq!(
+            SearchProtocol::resolve("https://api.kimi.com/coding/v1"),
+            SearchProtocol::AnthropicMessages
+        );
+        assert_eq!(
+            SearchProtocol::resolve("https://api.moonshot.cn/v1"),
+            SearchProtocol::AnthropicMessages
+        );
+        assert_eq!(
+            SearchProtocol::resolve("https://api.x.ai/v1"),
+            SearchProtocol::Responses
+        );
+    }
+    fn anthropic_payload() -> serde_json::Value {
+        serde_json::json!({
+            "id": "msg_test", "type": "message", "role": "assistant",
+            "model": "k3", "stop_reason": "end_turn",
+            "content": [
+                { "type": "text", "text": "Search results for query: 汇率" },
+                { "type": "server_tool_use", "id": "srv_1", "name": "web_search",
+                  "input": { "query": "汇率" } },
+                { "type": "web_search_tool_result", "tool_use_id": "srv_1",
+                  "content": [
+                    { "type": "web_search_result", "url": "https://a.com/x",
+                      "title": "A" },
+                    { "type": "web_search_result", "url": "https://b.com/y",
+                      "title": "B" },
+                    { "type": "web_search_result", "url": "https://a.com/x",
+                      "title": "A dup" },
+                    { "type": "web_search_tool_result_error",
+                      "error_code": "unavailable" }
+                  ] },
+                { "type": "thinking", "thinking": "...", "signature": "sig" },
+                { "type": "text", "text": "中间价 6.7948。" }
+            ]
+        })
+    }
+    #[tokio::test]
+    async fn anthropic_search_maps_answer_and_citations() {
+        use wiremock::matchers::{header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/messages"))
+            .and(header("anthropic-version", "2023-06-01"))
+            .and(header("Authorization", "Bearer test-key"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(anthropic_payload()))
+            .mount(&server)
+            .await;
+        let config = WebSearchConfig::Enabled {
+            api_key: "test-key".to_string(),
+            base_url: server.uri(),
+            model: "k3".to_string(),
+            extra_headers: IndexMap::new(),
+            alpha_test_key: None,
+        };
+        let client = WebSearchClient {
+            http: reqwest::Client::builder()
+                .default_headers({
+                    let mut h = HeaderMap::new();
+                    h.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+                    h.insert(AUTHORIZATION, HeaderValue::from_static("Bearer test-key"));
+                    h
+                })
+                .build()
+                .expect("http client"),
+            base_url: server.uri(),
+            model: "k3".to_string(),
+            protocol: SearchProtocol::AnthropicMessages,
+            api_key_provider: None,
+            attribution_callback: None,
+        };
+        let (content, citations) = client
+            .search("汇率", None)
+            .await
+            .expect("anthropic search must succeed");
+        assert_eq!(content, "中间价 6.7948。");
+        assert_eq!(
+            citations,
+            vec!["https://a.com/x".to_string(), "https://b.com/y".to_string()]
+        );
+        let (_c2, pairs) = client
+            .search_with_titles("汇率", None)
+            .await
+            .expect("search_with_titles must succeed");
+        assert_eq!(
+            pairs,
+            vec![
+                ("A".to_string(), "https://a.com/x".to_string()),
+                ("B".to_string(), "https://b.com/y".to_string())
+            ]
+        );
     }
 }

@@ -65,6 +65,13 @@ pub struct SamplerConfig {
     /// responses/messages backends.
     #[serde(default)]
     pub extra_body: IndexMap<String, serde_json::Value>,
+    /// Query parameters folded into every request URL (percent-encoded).
+    #[serde(default)]
+    pub query_params: IndexMap<String, String>,
+    /// Header name to environment variable, resolved into request headers at
+    /// client build and never persisted.
+    #[serde(default)]
+    pub env_http_headers: IndexMap<String, String>,
     /// Total context window size in tokens. The sampler does not enforce
     /// it; it is informational metadata used by the session for compaction
     /// decisions.
@@ -146,6 +153,8 @@ impl Default for SamplerConfig {
             auth_scheme: AuthScheme::default(),
             extra_headers: IndexMap::new(),
             extra_body: IndexMap::new(),
+            query_params: IndexMap::new(),
+            env_http_headers: IndexMap::new(),
             context_window: 0,
             force_http1: false,
             max_retries: None,
@@ -190,6 +199,8 @@ pub struct RetryPolicy {
     /// After this many rate-limit (429) retries, escalate to the caller.
     /// Lower than `max_retries` because rate-limit waits can be long.
     pub rate_limit_retry_threshold: u32,
+    #[serde(default)]
+    pub retry_only_before_output: bool,
 }
 
 impl Default for RetryPolicy {
@@ -197,6 +208,7 @@ impl Default for RetryPolicy {
         Self {
             max_retries: DEFAULT_MAX_RETRIES,
             rate_limit_retry_threshold: RATE_LIMIT_RETRY_THRESHOLD,
+            retry_only_before_output: false,
         }
     }
 }

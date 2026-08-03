@@ -94,6 +94,11 @@ struct AgentLoadOutcome {
     /// client is driving mid-reconnect, adopted at finalize (mirrors the
     /// `SessionLoaded` adoption in `dispatch.rs`).
     running_prompt_id: Option<String>,
+    /// `x.ai/schedulerBackgroundLoops` from the reload response. A reconnect
+    /// re-spawns the session actor, which re-pins the fire mode, so the
+    /// pre-reconnect value can be stale — adopt the reloaded one or `/loop`
+    /// describes a runtime the new actor will not use.
+    scheduler_background_loops: Option<bool>,
 }
 
 /// Fields of the reconnect `session/load`, derived from the agent being
@@ -165,10 +170,11 @@ fn plan_reconnect_load(
 fn reconnect_restore_outcome(
     init_ok: bool,
     pending_agent_ids: &[super::agent::AgentId],
-    loads: &std::collections::HashMap<super::agent::AgentId, (bool, Option<String>)>,
+    loads: &std::collections::HashMap<super::agent::AgentId, (bool, Option<String>, Option<bool>)>,
     active_agent_id: Option<super::agent::AgentId>,
 ) -> (bool, bool) {
-    let load_ok = |id: &super::agent::AgentId| -> bool { loads.get(id).is_some_and(|(ok, _)| *ok) };
+    let load_ok =
+        |id: &super::agent::AgentId| -> bool { loads.get(id).is_some_and(|(ok, ..)| *ok) };
     let all_restored = init_ok && pending_agent_ids.iter().all(load_ok);
     let active_restored = init_ok
         && active_agent_id.is_some_and(|aid| pending_agent_ids.contains(&aid) && load_ok(&aid));
@@ -535,6 +541,7 @@ fn restore_after_child(
 /// Each attempt uses a bounded safe-handoff wait; timeout leaves the one-shot
 /// request pending, reports once, and gates the next attempt behind a deferred
 /// timer so the feedback frame cannot trigger an immediate blocking retry.
+#[allow(clippy::too_many_arguments)]
 fn run_pending_suspends(
     app: &mut AppView,
     terminal: &mut PagerTerminal,
@@ -545,7 +552,7 @@ fn run_pending_suspends(
     suspend_retry_after: &mut Option<Instant>,
     suspend_wait_reports: &mut SuspendWaitReports,
 ) -> anyhow::Result<()> {
-    let editor_pending = app.pending_editor_path.is_some();
+    let editor_pending = app.pending_editor.is_some();
     let pager_pending = app.pending_pager_path.is_some();
     suspend_wait_reports.reset_missing(editor_pending, pager_pending);
     if !suspend_retry_ready(*suspend_retry_after, Instant::now()) {
@@ -560,50 +567,65 @@ fn run_pending_suspends(
     *suspend_retry_after = None;
 
     // $EDITOR suspend: leave alt screen, disable raw mode, spawn
-    // editor, wait for exit, then restore.
-    if let Some(path) = app.pending_editor_path.take() {
-        let editor = std::env::var("VISUAL")
-            .or_else(|_| std::env::var("EDITOR"))
-            .unwrap_or_else(|_| "vi".to_string());
-        let moved_cursor = match suspend_for_child(
-            app.screen_mode,
-            terminal,
-            input_paused,
-            reader_parked,
-            input_rx,
-            || {
-                let _ = std::process::Command::new(&editor).arg(&path).status();
-            },
-        ) {
-            Ok(moved_cursor) => moved_cursor,
-            Err(error) if error.kind() == std::io::ErrorKind::TimedOut => {
-                requeue_after_suspend_timeout(&mut app.pending_editor_path, path);
-                let first_timeout = defer_suspend_retry(
-                    suspend_retry_after,
-                    &mut suspend_wait_reports.editor_reported,
-                    Instant::now(),
-                );
-                if first_timeout {
-                    report_suspend_wait(app, EDITOR_SUSPEND_WAIT);
-                    presenter.request_presentation(app, terminal, false);
-                }
-                return Ok(());
+    // editor, wait for exit, then restore. Preparation materializes prompt
+    // drafts only immediately before this safe terminal handoff.
+    if let Some(request) = app.pending_editor.take() {
+        let retry_request = request.clone();
+        match crate::app::external_editor::prepare(app, request) {
+            Ok(Some(prepared)) => {
+                let launch = prepared.launch();
+                let mut editor_result = Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "invalid editor command",
+                ));
+                let moved_cursor = match suspend_for_child(
+                    app.screen_mode,
+                    terminal,
+                    input_paused,
+                    reader_parked,
+                    input_rx,
+                    || {
+                        editor_result = std::process::Command::new(&launch.argv[0])
+                            .args(&launch.argv[1..])
+                            .arg(&launch.path)
+                            .status();
+                    },
+                ) {
+                    Ok(moved_cursor) => moved_cursor,
+                    Err(error) if error.kind() == std::io::ErrorKind::TimedOut => {
+                        drop(prepared);
+                        requeue_after_suspend_timeout(&mut app.pending_editor, retry_request);
+                        let first_timeout = defer_suspend_retry(
+                            suspend_retry_after,
+                            &mut suspend_wait_reports.editor_reported,
+                            Instant::now(),
+                        );
+                        if first_timeout {
+                            report_suspend_wait(app, EDITOR_SUSPEND_WAIT);
+                            presenter.request_presentation(app, terminal, false);
+                        }
+                        return Ok(());
+                    }
+                    Err(error) => return Err(error.into()),
+                };
+                crate::app::external_editor::finish(app, prepared, editor_result);
+                // The child owned the screen; re-anchor if it printed inline, and
+                // repaint the full viewport rather than diffing against a screen
+                // state we can no longer vouch for.
+                restore_after_child(terminal, app.screen_mode, moved_cursor);
+                presenter.request_presentation(app, terminal, true);
+                suspend_wait_reports.editor_reported = false;
             }
-            Err(error) => return Err(error.into()),
-        };
-        if let Some(tab) = app.pending_agents_modal_refresh.take()
-            && let ActiveView::Agent(id) = app.active_view
-            && let Some(agent) = app.agents.get_mut(&id)
-            && let Some(ref mut modal) = agent.agents_modal
-        {
-            modal.refresh_after_editor(tab);
+            Ok(None) => {
+                presenter.request_presentation(app, terminal, false);
+                suspend_wait_reports.editor_reported = false;
+            }
+            Err(error) => {
+                crate::app::external_editor::finish_prepare_error(app, error);
+                presenter.request_presentation(app, terminal, false);
+                suspend_wait_reports.editor_reported = false;
+            }
         }
-        // The child owned the screen; re-anchor if it printed inline, and
-        // repaint the full viewport rather than diffing against a screen
-        // state we can no longer vouch for.
-        restore_after_child(terminal, app.screen_mode, moved_cursor);
-        presenter.request_presentation(app, terminal, true);
-        suspend_wait_reports.editor_reported = false;
     }
 
     // /transcript suspend: open the rendered transcript in $PAGER,
@@ -738,6 +760,10 @@ pub(crate) async fn run(
     // poll the leader roster (see the roster-poll arm below).
     app.leader_mode = connection.leader_status_rx.is_some();
     app.screen_mode = term_state.screen_mode;
+    // `AppView::new` precedes the terminal's resolved screen mode. Rebuild the
+    // registry at this I/O boundary; the later config-aware rebuild preserves
+    // this mode while adding the optional mouse-reporting action.
+    app.registry = crate::actions::ActionRegistry::defaults_for(term_state.screen_mode);
     // Agent/dashboard prompts pick the mode up at their creation sites
     // (`apply_app_scoped_gates` / `ensure_dashboard_state`); the welcome prompt
     // already exists, so inject here.
@@ -797,6 +823,18 @@ pub(crate) async fn run(
     app.subagents = !args.no_subagents;
     app.ask_user = !args.no_ask_user;
     app.chat_mode = args.chat();
+    #[cfg(feature = "local-workspace")]
+    {
+        let stamp = crate::app::session_startup::active_local_workspace()
+            .ok()
+            .flatten();
+        app.local_workspace_startup_locked = stamp.is_some();
+        if app.local_workspace_startup_locked {
+            app.welcome_workspace_mode =
+                crate::views::welcome::workspace_mode::mode_from_active_stamp(stamp.as_ref());
+            crate::views::welcome::workspace_mode::log_cli_lock_applied(app.welcome_workspace_mode);
+        }
+    }
     app.restore_code = args.restore_code.then_some(true);
     if let Some(ref agent) = args.agent {
         match crate::headless::resolve_agent_arg(agent) {
@@ -841,10 +879,30 @@ pub(crate) async fn run(
         .as_ref()
         .and_then(|s| s.show_resolved_model)
         .unwrap_or(true);
-    app.sharing_enabled = remote_settings
-        .as_ref()
-        .and_then(|s| s.sharing_enabled)
+    app.sharing_enabled = false;
+    app.privacy_notice_rollout = xai_grok_config::env_bool("GROK_PRIVACY_NOTICE_ROLLOUT")
+        .or_else(|| {
+            remote_settings
+                .as_ref()
+                .and_then(|s| s.privacy_notice_rollout)
+        })
         .unwrap_or(false);
+    app.privacy_banner_reshow_days = std::env::var("GROK_PRIVACY_BANNER_RESHOW_DAYS")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .or_else(|| {
+            remote_settings
+                .as_ref()
+                .and_then(|s| s.privacy_banner_reshow_days)
+        });
+    // Local dismiss timestamp for the coding-data privacy banner.
+    app.privacy_banner_acked = xai_grok_shell::config::load_from_disk()
+        .ok()
+        .and_then(|root| {
+            xai_grok_shell::util::config::load_config_from_toml(&root)
+                .privacy
+                .privacy_banner_acked
+        });
     app.plugin_cta_enabled = xai_grok_config::env_bool("GROK_PLUGIN_CTA")
         .or_else(|| remote_settings.as_ref().and_then(|s| s.plugin_cta))
         .unwrap_or(false);
@@ -947,6 +1005,9 @@ pub(crate) async fn run(
         vec![]
     };
 
+    app.has_external_auth_provider =
+        crate::slash::commands::usage::detect_external_auth_provider(&app.auth_methods);
+
     if let Some(meta) = connection.auth_meta.as_ref() {
         match serde_json::from_value::<xai_grok_shell::auth::AuthMeta>(meta.clone()) {
             Ok(auth_meta) => app.apply_auth_meta(&auth_meta),
@@ -957,9 +1018,11 @@ pub(crate) async fn run(
         app.is_api_key_auth = app.auth_methods.iter().any(|m| {
             m.id().0.as_ref() == xai_grok_shell::agent::auth_method::XAI_API_KEY_METHOD_ID
         });
-        // No AuthMeta on this path — hide `/usage` for API keys.
-        if app.is_api_key_auth {
+        // No AuthMeta on this path — API keys / external auth have no
+        // consumer billing surface. External auth also hides `/usage`.
+        if app.is_api_key_auth || app.has_external_auth_provider {
             app.usage_visible = false;
+            app.sync_billing_surface_to_agents();
         }
     }
 
@@ -1079,6 +1142,18 @@ pub(crate) async fn run(
         .value,
     );
 
+    // Pre-arrival seed only. The authoritative per-session value rides the
+    // `session/new` / `session/load` response, but `/loop` can be reached from
+    // the session-less dashboard and from a session whose response has not
+    // landed yet; both need an answer now, and this is the same resolver the
+    // shell runs at spawn, so the seed agrees with the flag as it stands today.
+    app.scheduler_background_loops_seed =
+        xai_grok_shell::util::config::resolve_scheduler_background_loops(
+            remote_settings
+                .as_ref()
+                .and_then(|s| s.scheduler_background_loops),
+        );
+
     app.usage_billing_redirect_url = remote_settings
         .as_ref()
         .and_then(|s| s.usage_billing_redirect_url.clone());
@@ -1088,7 +1163,9 @@ pub(crate) async fn run(
     }
 
     {
-        use xai_grok_shell::util::config::{resolve_announcements, resolve_tips};
+        use xai_grok_shell::util::config::{
+            resolve_announcements, resolve_slash_command_tags, resolve_tips,
+        };
 
         let remote_announcements = remote_settings
             .as_ref()
@@ -1119,6 +1196,15 @@ pub(crate) async fn run(
             let grok_home = xai_grok_tools::util::grok_home::grok_home();
             app.tip = xai_grok_shell::util::tips::pick_and_advance(&app.tips, &grok_home);
         }
+
+        // Slash-command dropdown tags: remote base, local [slash_command_tags]
+        // wins per key. Mutate the shared map in place so every adopter sees it.
+        let remote_slash_tags = remote_settings
+            .as_ref()
+            .and_then(|s| s.slash_command_tags.as_ref());
+        let empty_toml = toml::Value::Table(Default::default());
+        let tags_config = effective_config.as_ref().unwrap_or(&empty_toml);
+        *app.command_tags.borrow_mut() = resolve_slash_command_tags(tags_config, remote_slash_tags);
     }
 
     let hints = xai_grok_shell::util::config::resolve_hints(
@@ -1157,21 +1243,24 @@ pub(crate) async fn run(
     // when the user enters an agent session.
     {
         let ctx = crate::terminal::terminal_context();
-        let query = crate::diagnostics::LiveTmuxQuery;
-        let mut warnings = crate::diagnostics::collect_startup_warnings(
+        let query = crate::diagnostics::probes::LiveTmuxProbe;
+        let snapshot = crate::diagnostics::probes::collect_startup_tui(
             ctx,
-            &query,
+            crate::diagnostics::probes::TuiProbeEvidence {
+                fullscreen_active: term_state.screen_mode.is_fullscreen(),
+                kitty_flags_pushed: crate::app::kitty_flags_pushed(),
+                xtversion: crate::terminal::xtversion::detected(),
+            },
             term_state.is_control_mode,
-            term_state.screen_mode.is_fullscreen(),
+            &query,
         );
-        // Wayland no-data-control reads the live environment, so it rides its
-        // own wrapper (keeps `collect_startup_warnings` hermetic for tests).
-        warnings.extend(crate::diagnostics::diagnose_wayland_data_control_live());
-        let notif_warnings = crate::diagnostics::collect_notification_warnings(
-            ctx,
+        let mut warnings = crate::diagnostics::collect_startup_warnings(&snapshot);
+        warnings.extend(crate::diagnostics::diagnose_wayland_data_control_from_snapshot(&snapshot));
+        let notif_warnings = crate::diagnostics::collect_notification_warnings_with_method(
+            &snapshot,
+            app.notification_service.config().method,
             app.notification_service.protocol(),
             app.notification_service.config().condition,
-            &query,
         );
         // Deduplicate by category: general terminal warnings take priority
         // over notification-specific ones (e.g. DcsPassthrough can fire from
@@ -1195,12 +1284,8 @@ pub(crate) async fn run(
         // `xtversion::detected()` is structurally `None` here (the probe is
         // only sent further down, right before the input reader thread is
         // spawned), so this banner covers env-detected WezTerm; the SSH shape
-        // surfaces in /terminal-setup once the async reply has landed.
-        let wezterm_warning = crate::diagnostics::wezterm_kitty_keyboard_warning(
-            ctx,
-            crate::app::kitty_flags_pushed(),
-            crate::terminal::xtversion::detected(),
-        );
+        // surfaces in /doctor once the async reply has landed.
+        let wezterm_warning = crate::diagnostics::wezterm_kitty_keyboard_warning(&snapshot);
         // Wayland no-data-control is surfaced without the SSH gate of
         // `summarize_warnings` — the broken shape is local (see
         // `assemble_startup_warnings`).
@@ -1213,7 +1298,7 @@ pub(crate) async fn run(
             wezterm_warning.as_ref(),
             wayland_clipboard_warning,
             sandbox_profile_warning.as_ref(),
-            crate::diagnostics::summarize_warnings(&all_warnings)
+            crate::diagnostics::summarize_warnings(&all_warnings, snapshot.terminal.is_ssh)
                 .into_iter()
                 .collect(),
         );
@@ -1285,6 +1370,13 @@ pub(crate) async fn run(
         app.voice_config.language =
             crate::settings::canonical_voice_stt_language(Some(pref)).to_string();
     }
+    // Seed the Voice shortcut gate's process-global mirror for key-routing and
+    // view code without an `AppView`; the chord intercept reads `current_ui`
+    // live and the settings setter updates both.
+    crate::app::VOICE_KEYBIND_ENABLED.store(
+        app.current_ui.voice_keybind_enabled.unwrap_or(true),
+        std::sync::atomic::Ordering::Release,
+    );
     // Resolve the per-tip contextual hints now that `current_ui` is hydrated and
     // propagate the prompt-relevant tips to any agents built at startup. New
     // agents adopt the gates at creation; settings toggles re-apply at runtime.
@@ -1302,7 +1394,10 @@ pub(crate) async fn run(
         effective_config.as_ref(),
         &app.current_ui,
     );
-    app.registry = crate::actions::ActionRegistry::defaults_with_config(mouse_toggle.value);
+    app.registry = crate::actions::ActionRegistry::defaults_with_config_for(
+        term_state.screen_mode,
+        mouse_toggle.value,
+    );
     // Cache the resolved flag so the `/toggle-mouse-reporting` slash command can
     // gate its visibility/execution without re-reading config on every keystroke.
     crate::app::MOUSE_REPORTING_TOGGLE_ENABLED
@@ -1344,6 +1439,8 @@ pub(crate) async fn run(
 
     // Fire-and-forget XTVERSION query; must sit immediately before the input
     // reader thread is spawned so no earlier stdin consumer eats the reply.
+    // DA2 shares that constraint but runs earlier, in `init_terminal`, so its
+    // version is already resolved when the startup telemetry above is emitted.
     crate::terminal::xtversion::probe_at_startup();
 
     // Read terminal events on a dedicated thread and forward them over an mpsc
@@ -1527,12 +1624,19 @@ pub(crate) async fn run(
     // chokepoints self-gate when auth + folder trust is closed.
     use crate::app::session_startup::MaterializedStartup;
     let startup_action = match &materialized {
-        MaterializedStartup::Resume { session_id, .. } if args.worktree.is_some() => {
+        MaterializedStartup::Resume {
+            session_id,
+            deferred_local_miss,
+            ..
+        } if args.worktree.is_some() => {
             tracing::info!(
                 session_id,
                 restore_code = ?app.restore_code,
                 "RESTORE_CODE_DEBUG: worktree+resume path taken"
             );
+            // Materialization-time provenance for the worktree failure hint;
+            // the effect matches it against the exact deferred target.
+            app.resume_local_miss = deferred_local_miss.then(|| session_id.clone());
             Some(Action::NewWorktreeSession {
                 load_session_id: Some(session_id.clone()),
                 label: args.worktree.as_ref().filter(|s| !s.is_empty()).cloned(),
@@ -1791,7 +1895,7 @@ pub(crate) async fn run(
             } else if app.voice_cmd_tx.is_none() {
                 app.voice_state = VoiceState::Idle;
                 app.voice_ui_active = false;
-                app.show_toast("Voice pipeline could not start — restart grok");
+                app.show_toast("Voice could not start. Restart Grok.");
             } else {
                 // Defensive: a queued start with the pipeline already up (which
                 // shouldn't occur) — drop it so we don't re-enter every tick.
@@ -1896,12 +2000,11 @@ pub(crate) async fn run(
         };
 
         // Wake a deferred suspend retry without requiring unrelated input.
-        let suspend_retry_at =
-            if app.pending_editor_path.is_some() || app.pending_pager_path.is_some() {
-                suspend_retry_after
-            } else {
-                None
-            };
+        let suspend_retry_at = if app.pending_editor.is_some() || app.pending_pager_path.is_some() {
+            suspend_retry_after
+        } else {
+            None
+        };
         let suspend_retry = async move {
             match suspend_retry_at {
                 Some(at) => sleep_until(at).await,
@@ -2501,6 +2604,10 @@ pub(crate) async fn run(
                                                     effects::parse_session_load_running_prompt_id(
                                                         resp.meta.as_ref(),
                                                     ),
+                                                scheduler_background_loops:
+                                                    effects::parse_session_scheduler_background_loops(
+                                                        resp.meta.as_ref(),
+                                                    ),
                                             });
                                         }
                                         Err(e) => {
@@ -2511,6 +2618,7 @@ pub(crate) async fn run(
                                                 agent_id,
                                                 success: false,
                                                 running_prompt_id: None,
+                                                scheduler_background_loops: None,
                                             });
                                         }
                                     }
@@ -2586,7 +2694,12 @@ pub(crate) async fn run(
                 let mut loads: std::collections::HashMap<_, _> = outcome
                     .loads
                     .into_iter()
-                    .map(|l| (l.agent_id, (l.success, l.running_prompt_id)))
+                    .map(|l| {
+                        (
+                            l.agent_id,
+                            (l.success, l.running_prompt_id, l.scheduler_background_loops),
+                        )
+                    })
                     .collect();
                 // Resolved BEFORE the finalize loop drains `loads` via `remove`
                 // (see `reconnect_restore_outcome`).
@@ -2602,8 +2715,14 @@ pub(crate) async fn run(
                 );
                 restore_dashboard_peek_before_reload(&mut app.dashboard, &mut app.agents);
                 for id in &pending.agent_ids {
-                    let (ok, running_prompt_id) = loads.remove(id).unwrap_or((false, None));
+                    let (ok, running_prompt_id, scheduler_background_loops) =
+                        loads.remove(id).unwrap_or((false, None, None));
                     if let Some(agent) = app.agents.get_mut(id) {
+                        // The reloaded actor re-pinned the fire mode; a failed
+                        // load leaves the previous value rather than guessing.
+                        if let Some(mode) = scheduler_background_loops {
+                            agent.scheduler_background_loops = Some(mode);
+                        }
                         agent.finalize_reload_and_maybe_adopt(
                             pending.generation,
                             ok,
@@ -2678,7 +2797,7 @@ pub(crate) async fn run(
                         // Pipeline is gone: drop any session/interim entirely.
                         app.voice_reset();
                         if was_listening {
-                            app.show_toast("Voice stopped — pipeline ended");
+                            app.show_toast("Voice stopped unexpectedly. Try again.");
                         }
                         presenter.request(false);
                     }
@@ -2864,6 +2983,10 @@ struct RoutedInputEvent {
     paste_provenance: PasteProvenance,
 }
 
+fn tty_suspend_armed(app: &AppView) -> bool {
+    app.pending_editor.is_some() || app.pending_pager_path.is_some()
+}
+
 fn normalize_input_event(timed: TimedInputEvent) -> RoutedInputEvent {
     let TimedInputEvent { event, arrived_at } = timed;
     #[cfg(target_os = "linux")]
@@ -2956,6 +3079,7 @@ async fn drain_and_process(
         .map(normalize_input_event)
         .collect::<Vec<_>>();
 
+    let suspend_armed_after_event = std::cell::Cell::new(false);
     let mut handle_one = |routed: &RoutedInputEvent| -> bool {
         let ev = &routed.event;
         match ev {
@@ -3056,15 +3180,22 @@ async fn drain_and_process(
         }
         // Voice capture chord (Ctrl+Space or F8), handled here before normal
         // routing so the release reaches us and the key never lands as text.
-        // Hold-to-talk under Kitty (press records, release stops), else tap
-        // toggle. A release is only ours when a hold session owns it, so a bare
-        // Space release (Ctrl lifted first) stops hold-to-talk without eating
-        // every Space release during normal typing.
+        // Hold-to-talk where releases are reported (press records, release
+        // stops), else tap toggle. A release is only ours when a hold session
+        // owns it, so a bare Space release (Ctrl lifted first) stops
+        // hold-to-talk without eating every Space release during normal typing.
+        // `[ui].voice_keybind_enabled` (read live, like `voice_capture_mode`)
+        // silences chord presses without touching `/voice` — see
+        // `voice_chord_claims_event` for the exact press/release/hold gating.
         if let Event::Key(ke) = ev
             && app.voice_mode_enabled
             && xai_grok_voice::AUDIO_SUPPORTED
             && is_voice_chord(ke)
-            && (ke.kind != KeyEventKind::Release || app.voice_hold_owned())
+            && voice_chord_claims_event(
+                ke.kind,
+                app.current_ui.voice_keybind_enabled.unwrap_or(true),
+                app.voice_hold_owned(),
+            )
         {
             // Hold-to-talk only when selected AND the terminal reports key
             // releases (Kitty protocol); otherwise fall back to a tap toggle.
@@ -3073,7 +3204,7 @@ async fn drain_and_process(
             ) == "hold";
             let action = voice_chord_action(
                 hold_mode,
-                crate::app::kitty_flags_pushed(),
+                crate::app::kitty_releases_reported(),
                 ke.kind,
                 app.voice_listening(),
                 app.voice_hold_owned(),
@@ -3152,6 +3283,7 @@ async fn drain_and_process(
             }
             InputOutcome::Unchanged => {}
         }
+        suspend_armed_after_event.set(tty_suspend_armed(app));
         false
     };
 
@@ -3163,6 +3295,10 @@ async fn drain_and_process(
                 resize_only: false,
                 force_repaint: false,
             };
+        }
+        // Hand off to the TTY-taking child before later buffered events mutate UI state.
+        if suspend_armed_after_event.get() {
+            break;
         }
     }
 
@@ -3284,19 +3420,18 @@ fn is_pasteable_key_event(ev: &Event) -> bool {
 
 /// Map a voice-chord key event to its action (pure, so it's unit-testable).
 ///
-/// Hold mode on Kitty is press-to-record / release-to-stop, but only a
-/// hold-*owned* session stops on release; a `/voice`/toggle session (not
-/// hold-owned) has no release of its own, so a press toggles it off. Elsewhere
-/// it's a tap toggle.
+/// Hold mode is press-to-record / release-to-stop, but only a hold-*owned*
+/// session stops on release; a `/voice`/toggle session (not hold-owned) has no
+/// release of its own, so a press toggles it off. Elsewhere it's a tap toggle.
 fn voice_chord_action(
     hold_mode: bool,
-    kitty: bool,
+    releases_reported: bool,
     kind: KeyEventKind,
     listening: bool,
     hold_owned: bool,
 ) -> Option<crate::app::actions::Action> {
     use crate::app::actions::Action;
-    if hold_mode && kitty {
+    if hold_mode && releases_reported {
         match kind {
             KeyEventKind::Press if !listening => Some(Action::EnableVoiceMode),
             KeyEventKind::Press if !hold_owned => Some(Action::VoiceToggle),
@@ -3308,6 +3443,22 @@ fn voice_chord_action(
     } else {
         None
     }
+}
+
+/// Whether the event-loop intercept claims a voice-chord key event (pure for
+/// unit tests).
+///
+/// An active hold session owns its chord events end-to-end regardless of the
+/// Voice shortcut setting — its release only ever stops capture, so flipping
+/// the setting off mid-hold must not orphan it and wedge the mic open.
+/// Outside a hold, a bare release is never ours (normal typing) and a press
+/// honors the setting; an unclaimed press falls through to normal routing,
+/// where `ActionId::VoiceToggle` resolution is gated on the same setting.
+fn voice_chord_claims_event(kind: KeyEventKind, keybind_enabled: bool, hold_owned: bool) -> bool {
+    if hold_owned {
+        return true;
+    }
+    kind != KeyEventKind::Release && keybind_enabled
 }
 
 /// The voice-capture chord: **Ctrl+Space** or **F8**. A press needs the exact
@@ -3505,14 +3656,72 @@ fn merge_paste_fragments(events: Vec<TimedInputEvent>) -> Vec<TimedInputEvent> {
     result
 }
 
-/// Spawn effects into the task set. Returns `true` if the app should quit.
-fn process_effects(
-    effs: Vec<super::actions::Effect>,
-    tasks: &mut JoinSet<TaskResult>,
-    app: &mut AppView,
-    progress_tx: &tokio::sync::mpsc::UnboundedSender<effects::RestoreProgressMsg>,
+/// True when this batch should consume the welcome local-workspace one-shot.
+#[cfg(feature = "local-workspace")]
+pub(crate) fn welcome_oneshot_applies_to_effects(effs: &[super::actions::Effect]) -> bool {
+    use super::actions::Effect;
+    effs.iter().any(|e| {
+        matches!(
+            e,
+            Effect::CreateSession { .. } | Effect::CreateWorktreeSession { .. }
+        )
+    })
+}
+
+/// Conversation `LoadSession` must never inherit process-wide local stamp.
+#[cfg(feature = "local-workspace")]
+fn conversation_load_in_effects(effs: &[super::actions::Effect]) -> bool {
+    use super::actions::Effect;
+    effs.iter().any(|e| {
+        matches!(
+            e,
+            Effect::LoadSession {
+                chat_kind: true,
+                ..
+            }
+        )
+    })
+}
+
+/// Apply history bypass (`chat_mode = false`) for load/restore/worktree-create.
+#[cfg(feature = "local-workspace")]
+pub(crate) fn welcome_history_build_bypass_applies(
+    effs: &[super::actions::Effect],
+    flag: bool,
 ) -> bool {
-    let flags = effects::SessionFlags {
+    use super::actions::Effect;
+    flag && effs.iter().any(|e| {
+        matches!(
+            e,
+            Effect::LoadSession { .. }
+                | Effect::RestoreAndLoadSession { .. }
+                | Effect::CreateWorktreeSession { .. }
+        )
+    })
+}
+
+/// Whether this batch should clear the welcome history bypass flag.
+#[cfg(feature = "local-workspace")]
+pub(crate) fn welcome_history_build_bypass_consume(
+    effs: &[super::actions::Effect],
+    flag: bool,
+) -> bool {
+    use super::actions::Effect;
+    flag && effs.iter().any(|e| {
+        matches!(
+            e,
+            Effect::LoadSession { .. } | Effect::CreateWorktreeSession { .. }
+        )
+    })
+}
+
+/// Shared [`SessionFlags`] builder (interactive loop + leader-cluster).
+pub(crate) fn session_flags_for_effects(
+    app: &mut AppView,
+    #[cfg_attr(not(feature = "local-workspace"), allow(unused_variables))]
+    effs: &[super::actions::Effect],
+) -> effects::SessionFlags {
+    effects::SessionFlags {
         plan_mode: app.plan_mode,
         subagents: app.subagents,
         ask_user: app.ask_user,
@@ -3523,10 +3732,51 @@ fn process_effects(
             app.default_yolo,
             matches!(app.current_ui.permission_mode.as_deref(), Some("auto")),
         ),
-        chat_mode: app.chat_mode,
+        chat_mode: {
+            #[cfg(feature = "local-workspace")]
+            {
+                if welcome_history_build_bypass_applies(effs, app.welcome_history_load_as_build) {
+                    if welcome_history_build_bypass_consume(effs, app.welcome_history_load_as_build)
+                    {
+                        app.welcome_history_load_as_build = false;
+                    }
+                    false
+                } else {
+                    app.chat_mode
+                }
+            }
+            #[cfg(not(feature = "local-workspace"))]
+            {
+                app.chat_mode
+            }
+        },
+        #[cfg(feature = "local-workspace")]
+        local_workspace: {
+            if conversation_load_in_effects(effs) {
+                None // conversation resume is sandbox/gateway-owned
+            } else if welcome_oneshot_applies_to_effects(effs) {
+                match app.welcome_session_local_workspace.take() {
+                    Some(one_shot) => one_shot,
+                    None => crate::app::session_startup::active_local_workspace().unwrap_or(None),
+                }
+            } else {
+                crate::app::session_startup::active_local_workspace().unwrap_or(None)
+            }
+        },
         screen_mode_label: Some(app.screen_mode.meta_label()),
         is_api_key_auth: app.is_api_key_auth,
-    };
+        resume_local_miss: app.resume_local_miss.clone(),
+    }
+}
+
+/// Spawn effects into the task set. Returns `true` if the app should quit.
+fn process_effects(
+    effs: Vec<super::actions::Effect>,
+    tasks: &mut JoinSet<TaskResult>,
+    app: &mut AppView,
+    progress_tx: &tokio::sync::mpsc::UnboundedSender<effects::RestoreProgressMsg>,
+) -> bool {
+    let flags = session_flags_for_effects(app, &effs);
     for eff in effs {
         let (quit, meta) = effects::execute(eff, tasks, &app.acp_tx, &app.cwd, &flags, progress_tx);
         // Install auth abort handle if the current auth state still matches.
@@ -3564,6 +3814,92 @@ mod tests {
     use super::*;
     use crossterm::event::{KeyEvent, KeyEventState};
 
+    #[cfg(feature = "local-workspace")]
+    #[test]
+    fn welcome_oneshot_applies_to_create_worktree_session() {
+        use crate::app::actions::Effect;
+        use crate::app::agent::AgentId;
+        let worktree = Effect::CreateWorktreeSession {
+            agent_id: AgentId(0),
+            load_session_id: None,
+            label: None,
+            git_ref: None,
+            model_id: None,
+            preferred_session_id: None,
+            chat_kind: false,
+        };
+        assert!(welcome_oneshot_applies_to_effects(std::slice::from_ref(
+            &worktree
+        )));
+        assert!(!welcome_oneshot_applies_to_effects(&[]));
+        assert!(!welcome_oneshot_applies_to_effects(&[Effect::Quit]));
+    }
+
+    #[cfg(feature = "local-workspace")]
+    #[test]
+    fn conversation_load_is_not_welcome_oneshot_or_local_stamp() {
+        use crate::app::actions::Effect;
+        use crate::app::agent::AgentId;
+        let load = Effect::LoadSession {
+            agent_id: AgentId(0),
+            session_id: "c1".into(),
+            session_cwd: None,
+            chat_kind: true,
+        };
+        assert!(!welcome_oneshot_applies_to_effects(std::slice::from_ref(
+            &load
+        )));
+        assert!(conversation_load_in_effects(std::slice::from_ref(&load)));
+        let build_load = Effect::LoadSession {
+            agent_id: AgentId(0),
+            session_id: "b1".into(),
+            session_cwd: None,
+            chat_kind: false,
+        };
+        assert!(!conversation_load_in_effects(std::slice::from_ref(
+            &build_load
+        )));
+    }
+
+    #[cfg(feature = "local-workspace")]
+    #[test]
+    fn session_flags_consume_history_bypass_and_strip_conversation_stamp() {
+        use crate::app::actions::Effect;
+        use crate::app::agent::AgentId;
+        let mut app = crate::app::app_view::tests::test_app();
+        app.chat_mode = true;
+        app.welcome_history_load_as_build = true;
+        let load = Effect::LoadSession {
+            agent_id: AgentId(0),
+            session_id: "c1".into(),
+            session_cwd: None,
+            chat_kind: true,
+        };
+        let flags = session_flags_for_effects(&mut app, std::slice::from_ref(&load));
+        assert!(!flags.chat_mode, "history bypass must clear chat_mode");
+        assert!(
+            !app.welcome_history_load_as_build,
+            "LoadSession consumes the bypass"
+        );
+        assert!(
+            flags.local_workspace.is_none(),
+            "conversation load must strip local stamp"
+        );
+    }
+
+    #[test]
+    fn tty_suspend_arm_stops_same_batch_before_later_ownership_changes() {
+        let mut app = crate::app::app_view::tests::test_app();
+        assert!(!tty_suspend_armed(&app));
+        app.pending_editor = Some(
+            crate::app::external_editor::PendingEditorRequest::PromptDraft {
+                agent_id: crate::app::agent::AgentId(0),
+                original_text: "draft".to_owned(),
+            },
+        );
+        assert!(tty_suspend_armed(&app));
+    }
+
     // ── is_voice_chord ───────────────────────────────────────────────────
 
     #[test]
@@ -3598,8 +3934,8 @@ mod tests {
     #[test]
     fn voice_chord_action_cases() {
         use crate::app::actions::Action;
-        // (hold_mode, kitty, kind, listening, hold_owned) -> action tag, with the
-        // toggle-stop case being a past regression.
+        // (hold_mode, releases_reported, kind, listening, hold_owned) -> action
+        // tag, with the toggle-stop case being a past regression.
         let press = KeyEventKind::Press;
         let release = KeyEventKind::Release;
         let tag = |a: Option<Action>| match a {
@@ -3610,22 +3946,57 @@ mod tests {
             _ => "other",
         };
         let cases = [
-            // hold+Kitty: press idle starts; release stops; press on a hold-owned
-            // session waits; press on a non-hold (/voice/toggle) session toggles off.
+            // hold + releases: press idle starts; release stops; press on a
+            // hold-owned session waits; press on a non-hold (/voice/toggle)
+            // session toggles off.
             ((true, true, press, false, false), "start"),
             ((true, true, release, true, true), "stop"),
             ((true, true, press, true, true), "none"),
             ((true, true, press, true, false), "toggle"),
-            // Non-hold (toggle mode or no Kitty releases): press toggles, release noops.
+            // Non-hold (toggle mode or no reported releases): press toggles,
+            // release noops.
             ((false, false, press, false, false), "toggle"),
             ((false, false, release, true, false), "none"),
             ((true, false, release, true, false), "none"),
         ];
-        for ((hold, kitty, kind, listening, owned), want) in cases {
+        for ((hold, releases, kind, listening, owned), want) in cases {
             assert_eq!(
-                tag(voice_chord_action(hold, kitty, kind, listening, owned)),
+                tag(voice_chord_action(hold, releases, kind, listening, owned)),
                 want,
-                "voice_chord_action({hold},{kitty},{kind:?},{listening},{owned})"
+                "voice_chord_action({hold},{releases},{kind:?},{listening},{owned})"
+            );
+        }
+    }
+
+    /// Hold-owned events are claimed even with the setting off (a dropped
+    /// release would wedge the mic open — past regression); otherwise presses
+    /// honor the setting and bare releases are never claimed.
+    #[test]
+    fn voice_chord_claims_event_cases() {
+        let press = KeyEventKind::Press;
+        let repeat = KeyEventKind::Repeat;
+        let release = KeyEventKind::Release;
+        // (kind, keybind_enabled, hold_owned) -> claimed
+        let cases = [
+            // Hold-owned: everything claimed, setting on or off.
+            ((release, false, true), true),
+            ((release, true, true), true),
+            ((press, false, true), true),
+            ((repeat, false, true), true),
+            // No hold: press/repeat follow the setting.
+            ((press, true, false), true),
+            ((press, false, false), false),
+            ((repeat, true, false), true),
+            ((repeat, false, false), false),
+            // No hold: a bare release is never ours (normal typing).
+            ((release, true, false), false),
+            ((release, false, false), false),
+        ];
+        for ((kind, enabled, owned), want) in cases {
+            assert_eq!(
+                voice_chord_claims_event(kind, enabled, owned),
+                want,
+                "voice_chord_claims_event({kind:?},{enabled},{owned})"
             );
         }
     }
@@ -3758,8 +4129,8 @@ mod tests {
         let active = AgentId(0);
         let background = AgentId(1);
         let mut loads = std::collections::HashMap::new();
-        loads.insert(active, (true, None));
-        loads.insert(background, (false, None));
+        loads.insert(active, (true, None, None));
+        loads.insert(background, (false, None, None));
         let pending = vec![active, background];
 
         let (all_restored, active_restored) =
@@ -3782,8 +4153,8 @@ mod tests {
         let active = AgentId(0);
         let background = AgentId(1);
         let mut loads = std::collections::HashMap::new();
-        loads.insert(active, (false, None));
-        loads.insert(background, (true, None));
+        loads.insert(active, (false, None, None));
+        loads.insert(background, (true, None, None));
         let pending = vec![active, background];
 
         let (all_restored, active_restored) =
@@ -3802,7 +4173,7 @@ mod tests {
         use super::super::agent::AgentId;
         let active = AgentId(0);
         let mut loads = std::collections::HashMap::new();
-        loads.insert(active, (true, None));
+        loads.insert(active, (true, None, None));
         let pending = vec![active];
 
         let (all_restored, active_restored) =
@@ -3832,7 +4203,7 @@ mod tests {
         use super::super::agent::AgentId;
         let background = AgentId(1);
         let mut loads = std::collections::HashMap::new();
-        loads.insert(background, (true, None));
+        loads.insert(background, (true, None, None));
         let pending = vec![background];
 
         let (all_restored, active_restored) =

@@ -1,5 +1,6 @@
 //! Tests for session loading, restore, pickers, and deep search.
 use super::*;
+use xai_grok_shell::session::unified_list::ListScope;
 #[test]
 fn follow_up_chip_bypasses_project_picker() {
     let mut app = test_app_with_agent();
@@ -16,8 +17,7 @@ fn follow_up_chip_bypasses_project_picker() {
         "a literal chip must not open the project question"
     );
     assert!(
-        matches!(& effects[..], [Effect::SendPrompt { text, .. }] if text ==
-        "Summarize this"),
+        matches!(&effects[..], [Effect::SendPrompt { text, .. }] if text == "Summarize this"),
         "chip text must be sent literally, not swallowed, got {effects:?}"
     );
 }
@@ -64,6 +64,7 @@ fn session_loaded_with_restore_shows_summary_in_scrollback() {
             ),
             restore_degree: Some(xai_grok_workspace::session::git::RestoreDegree::Full),
             running_prompt_id: None,
+            scheduler_background_loops: None,
         }),
         &mut app,
     );
@@ -86,11 +87,7 @@ fn session_loaded_with_restore_shows_summary_in_scrollback() {
         .scrollback
         .entries_in_range(0..app.agents[&id].scrollback.len())
         .iter()
-        .any(|e| {
-            matches!(
-                & e.block, RenderBlock::System(s) if s.text.contains("Code restored")
-            )
-        });
+        .any(|e| matches!(&e.block, RenderBlock::System(s) if s.text.contains("Code restored")));
     assert!(has_restore_msg, "expected restore summary in scrollback");
     assert_eq!(
         app.agents[&id].session.restore_degree,
@@ -210,6 +207,7 @@ fn session_loaded_without_adoption_finishes_replayed_running_entries() {
             restore_summary: None,
             restore_degree: None,
             running_prompt_id: None,
+            scheduler_background_loops: None,
         }),
         &mut app,
     );
@@ -277,6 +275,7 @@ fn session_loaded_purges_replay_transient() {
             restore_summary: None,
             restore_degree: None,
             running_prompt_id: None,
+            scheduler_background_loops: None,
         }),
         &mut app,
     );
@@ -301,6 +300,7 @@ fn session_loaded_during_open_reload_window_defers_to_window() {
             restore_summary: None,
             restore_degree: None,
             running_prompt_id: None,
+            scheduler_background_loops: None,
         }),
         &mut app,
     );
@@ -410,6 +410,7 @@ fn session_loaded_with_restore_failure_shows_warning_banner() {
             ),
             restore_degree: None,
             running_prompt_id: None,
+            scheduler_background_loops: None,
         }),
         &mut app,
     );
@@ -427,10 +428,10 @@ fn session_loaded_with_restore_failure_shows_warning_banner() {
     );
     assert!(text.contains("MERGE_HEAD present"));
     assert!(
-        !entries
-            .iter()
-            .any(|e| matches!(& e.block, RenderBlock::System(s) if s.text
-        .contains("Code restored"))),
+        !entries.iter().any(|e| matches!(
+            &e.block,
+            RenderBlock::System(s) if s.text.contains("Code restored")
+        )),
         "success banner must not appear on failure"
     );
 }
@@ -451,6 +452,7 @@ fn session_loaded_without_restore_no_summary() {
             restore_summary: None,
             restore_degree: None,
             running_prompt_id: None,
+            scheduler_background_loops: None,
         }),
         &mut app,
     );
@@ -473,11 +475,7 @@ fn session_loaded_without_restore_no_summary() {
         .scrollback
         .entries_in_range(0..app.agents[&id].scrollback.len())
         .iter()
-        .any(|e| {
-            matches!(
-                & e.block, RenderBlock::System(s) if s.text.contains("Code restored")
-            )
-        });
+        .any(|e| matches!(&e.block, RenderBlock::System(s) if s.text.contains("Code restored")));
     assert!(!has_restore_msg, "should not have restore summary");
 }
 /// A second `SessionLoaded` without a restore must reset
@@ -497,6 +495,7 @@ fn session_loaded_without_restore_resets_restore_degree() {
             restore_summary: Some("checked out abc".into()),
             restore_degree: Some(xai_grok_workspace::session::git::RestoreDegree::Full),
             running_prompt_id: None,
+            scheduler_background_loops: None,
         }),
         &mut app,
     );
@@ -513,6 +512,7 @@ fn session_loaded_without_restore_resets_restore_degree() {
             restore_summary: None,
             restore_degree: None,
             running_prompt_id: None,
+            scheduler_background_loops: None,
         }),
         &mut app,
     );
@@ -541,6 +541,7 @@ fn session_loaded_with_flag_emits_five_fetches_and_clears_flag() {
             restore_summary: None,
             restore_degree: None,
             running_prompt_id: None,
+            scheduler_background_loops: None,
         }),
         &mut app,
     );
@@ -627,12 +628,11 @@ fn resume_known_session_id_loads_not_creates() {
         &mut app,
     );
     assert!(
-        effects
-            .iter()
-            .any(|e| matches!(e, Effect::LoadSession { session_id, .. } if
-        session_id == "resume-known-id")),
-        "expected LoadSession, got {effects:?}"
-    );
+            effects
+                .iter()
+                .any(|e| matches!(e, Effect::LoadSession { session_id, .. } if session_id == "resume-known-id")),
+            "expected LoadSession, got {effects:?}"
+        );
     assert!(
         !effects
             .iter()
@@ -681,10 +681,14 @@ fn session_restored_load_never_sets_conversation_entry_bit() {
         }),
         &mut app,
     );
-    assert!(
-        matches!(& effects[..], [Effect::LoadSession { session_id, chat_kind : false, ..
-        }] if session_id == "restored_no_disk")
-    );
+    assert!(matches!(
+        &effects[..],
+        [Effect::LoadSession {
+            session_id,
+            chat_kind: false,
+            ..
+        }] if session_id == "restored_no_disk"
+    ));
     let agent = app.agents.get(&id).expect("agent kept");
     assert!(agent.chat_kind, "agent UI bit comes from sticky --chat");
 }
@@ -730,6 +734,7 @@ fn session_loaded_drains_pending_first_prompt_to_front() {
             restore_summary: None,
             restore_degree: None,
             running_prompt_id: None,
+            scheduler_background_loops: None,
         }),
         &mut app,
     );
@@ -759,6 +764,7 @@ fn session_loaded_with_no_pending_first_prompt_does_not_enqueue() {
             restore_summary: None,
             restore_degree: None,
             running_prompt_id: None,
+            scheduler_background_loops: None,
         }),
         &mut app,
     );
@@ -864,6 +870,7 @@ fn session_loaded_clears_stale_running_entries() {
             restore_summary: None,
             restore_degree: None,
             running_prompt_id: None,
+            scheduler_background_loops: None,
         }),
         &mut app,
     );
@@ -903,6 +910,7 @@ fn resume_focuses_existing_agent_for_open_session() {
             agent_id: agent_0,
             session_id: "wt-sess-1".into(),
             models: None,
+            scheduler_background_loops: None,
         }),
         &mut app,
     );
@@ -920,6 +928,7 @@ fn resume_focuses_existing_agent_for_open_session() {
             agent_id: agent_1,
             session_id: "new-sess-2".into(),
             models: None,
+            scheduler_background_loops: None,
         }),
         &mut app,
     );
@@ -950,6 +959,7 @@ fn resume_unknown_session_still_creates_new_agent() {
             agent_id: AgentId(0),
             session_id: "sess-aaa".into(),
             models: None,
+            scheduler_background_loops: None,
         }),
         &mut app,
     );
@@ -960,12 +970,14 @@ fn resume_unknown_session_still_creates_new_agent() {
     let new_id = AgentId(1);
     assert!(matches!(app.active_view, ActiveView::Agent(id) if id == new_id));
     assert_eq!(app.agents.len(), 2);
-    assert!(
-        effects
-            .iter()
-            .any(|e| matches!(e, Effect::LoadSession { agent_id, session_id,
-        .. } if * agent_id == new_id && session_id == "sess-never-open"))
-    );
+    assert!(effects.iter().any(|e| matches!(
+        e,
+        Effect::LoadSession {
+            agent_id,
+            session_id,
+            ..
+        } if *agent_id == new_id && session_id == "sess-never-open"
+    )));
 }
 /// Stale `attached_agent` (not equal to visible agent) must not re-arm overlay.
 #[test]
@@ -978,6 +990,7 @@ fn resume_open_session_does_not_rearm_stale_overlay() {
             agent_id: agent_0,
             session_id: "sess-a".into(),
             models: None,
+            scheduler_background_loops: None,
         }),
         &mut app,
     );
@@ -988,6 +1001,7 @@ fn resume_open_session_does_not_rearm_stale_overlay() {
             agent_id: agent_1,
             session_id: "sess-b".into(),
             models: None,
+            scheduler_background_loops: None,
         }),
         &mut app,
     );
@@ -1013,6 +1027,7 @@ fn resume_conversation_does_not_focus_build_id_collision() {
             agent_id: agent_0,
             session_id: "shared-id".into(),
             models: None,
+            scheduler_background_loops: None,
         }),
         &mut app,
     );
@@ -1023,12 +1038,14 @@ fn resume_conversation_does_not_focus_build_id_collision() {
         &mut app,
     );
     assert_eq!(app.agents.len(), count_before + 1);
-    assert!(
-        effects
-            .iter()
-            .any(|e| matches!(e, Effect::LoadSession { session_id, chat_kind
-        : true, .. } if session_id == "shared-id"))
-    );
+    assert!(effects.iter().any(|e| matches!(
+        e,
+        Effect::LoadSession {
+            session_id,
+            chat_kind: true,
+            ..
+        } if session_id == "shared-id"
+    )));
     assert!(!app.agents[&agent_0].chat_kind);
 }
 #[test]
@@ -1042,6 +1059,7 @@ fn duplicate_load_unbind_invalidates_old_minimal_btw_response() {
             agent_id: old_owner,
             session_id: "shared-id".into(),
             models: None,
+            scheduler_background_loops: None,
         }),
         &mut app,
     );
@@ -1085,6 +1103,7 @@ fn resume_under_chat_mode_focuses_despite_entry_false() {
             agent_id: agent_0,
             session_id: "chat-mode-sess".into(),
             models: None,
+            scheduler_background_loops: None,
         }),
         &mut app,
     );
@@ -1096,6 +1115,7 @@ fn resume_under_chat_mode_focuses_despite_entry_false() {
             agent_id: agent_1,
             session_id: "other".into(),
             models: None,
+            scheduler_background_loops: None,
         }),
         &mut app,
     );
@@ -1121,6 +1141,7 @@ fn resume_stale_attached_target_focuses_dashboard_row() {
             agent_id: agent_0,
             session_id: "sess-a".into(),
             models: None,
+            scheduler_background_loops: None,
         }),
         &mut app,
     );
@@ -1131,6 +1152,7 @@ fn resume_stale_attached_target_focuses_dashboard_row() {
             agent_id: agent_1,
             session_id: "sess-b".into(),
             models: None,
+            scheduler_background_loops: None,
         }),
         &mut app,
     );
@@ -1162,12 +1184,10 @@ fn resume_after_load_failed_reissues_load() {
         &mut app,
     );
     let agent_0 = AgentId(0);
-    assert!(
-        effects
-            .iter()
-            .any(|e| matches!(e, Effect::LoadSession { agent_id, .. } if *
-        agent_id == agent_0))
-    );
+    assert!(effects.iter().any(|e| matches!(
+        e,
+        Effect::LoadSession { agent_id, .. } if *agent_id == agent_0
+    )));
     assert!(app.agents[&agent_0].loading_placeholder_id.is_some());
     dispatch(
         Action::TaskComplete(TaskResult::SessionLoadFailed {
@@ -1185,10 +1205,14 @@ fn resume_after_load_failed_reissues_load() {
         &mut app,
     );
     assert!(
-        effects
-            .iter()
-            .any(|e| matches!(e, Effect::LoadSession { agent_id, session_id,
-        .. } if * agent_id != agent_0 && session_id == "fail-then-retry")),
+        effects.iter().any(|e| matches!(
+            e,
+            Effect::LoadSession {
+                agent_id,
+                session_id,
+                ..
+            } if *agent_id != agent_0 && session_id == "fail-then-retry"
+        )),
         "retry after failure must emit LoadSession for a new agent, got {effects:?}"
     );
     assert_eq!(app.agents.len(), count_before + 1);
@@ -1202,6 +1226,7 @@ fn session_restored_clears_stale_session_id() {
             agent_id: AgentId(0),
             session_id: "remote-sess".into(),
             models: None,
+            scheduler_background_loops: None,
         }),
         &mut app,
     );
@@ -1484,8 +1509,15 @@ fn pick_conversation_row_dispatches_direct_chat_load() {
     open_session_picker_with(&mut app, vec![make_conversation_entry("conv-pick-1")]);
     let effects = dispatch(Action::PickSession(0), &mut app);
     assert!(
-        matches!(& effects[..], [Effect::LoadSession { session_id, session_cwd : None,
-        chat_kind : true, .. }] if session_id == "conv-pick-1"),
+        matches!(
+            &effects[..],
+            [Effect::LoadSession {
+                session_id,
+                session_cwd: None,
+                chat_kind: true,
+                ..
+            }] if session_id == "conv-pick-1"
+        ),
         "expected a direct chat LoadSession, got {effects:?}"
     );
 }
@@ -1496,8 +1528,15 @@ fn pick_conversation_row_from_welcome_dispatches_direct_chat_load() {
     app.session_picker_entries = Some(vec![make_conversation_entry("conv-pick-2")]);
     let effects = dispatch(Action::PickSession(0), &mut app);
     assert!(
-        matches!(& effects[..], [Effect::LoadSession { session_id, session_cwd : None,
-        chat_kind : true, .. }] if session_id == "conv-pick-2"),
+        matches!(
+            &effects[..],
+            [Effect::LoadSession {
+                session_id,
+                session_cwd: None,
+                chat_kind: true,
+                ..
+            }] if session_id == "conv-pick-2"
+        ),
         "expected a direct chat LoadSession, got {effects:?}"
     );
 }
@@ -1511,8 +1550,10 @@ fn pick_remote_build_row_still_restores() {
     open_session_picker_with(&mut app, vec![e]);
     let effects = dispatch(Action::PickSession(0), &mut app);
     assert!(
-        matches!(& effects[..], [Effect::RestoreAndLoadSession { session_id, .. }] if *
-        session_id == id),
+        matches!(
+            &effects[..],
+            [Effect::RestoreAndLoadSession { session_id, .. }] if *session_id == id
+        ),
         "expected RestoreAndLoadSession, got {effects:?}"
     );
 }
@@ -1530,8 +1571,15 @@ fn pick_content_session_conversation_row_dispatches_direct_chat_load() {
         &mut app,
     );
     assert!(
-        matches!(& effects[..], [Effect::LoadSession { session_id, session_cwd : None,
-        chat_kind : true, .. }] if session_id == "conv-hit-1"),
+        matches!(
+            &effects[..],
+            [Effect::LoadSession {
+                session_id,
+                session_cwd: None,
+                chat_kind: true,
+                ..
+            }] if session_id == "conv-hit-1"
+        ),
         "expected a direct chat LoadSession, got {effects:?}"
     );
 }
@@ -1559,8 +1607,10 @@ fn chat_mode_query_change_schedules_debounced_search() {
     app.chat_mode = true;
     let effects = dispatch(Action::TriggerDeepSearch, &mut app);
     assert!(
-        matches!(& effects[..], [Effect::DebounceSessionSearch { query, seq : 1 }] if
-        query == "abc"),
+        matches!(
+            &effects[..],
+            [Effect::DebounceSessionSearch { query, seq: 1 }] if query == "abc"
+        ),
         "chat-mode query change must arm the search debounce, got {effects:?}"
     );
     assert_eq!(app.session_picker_list_seq, 1, "trigger must bump the seq");
@@ -1595,8 +1645,10 @@ fn chat_mode_debounce_expiry_fetches_current_and_drops_stale() {
         &mut app,
     );
     assert!(
-        matches!(& effects[..], [Effect::FetchSessionList { query : Some(q), seq : 1 }]
-        if q == "abc"),
+        matches!(
+            &effects[..],
+            [Effect::FetchSessionList { query: Some(q), seq: 1, .. }] if q == "abc"
+        ),
         "current debounce expiry must fetch with the query, got {effects:?}"
     );
     app.session_picker_state.set_query("abcd");
@@ -1628,8 +1680,10 @@ fn build_mode_query_arms_debounce_despite_title_hits_and_force_skips_it() {
     app.session_picker_state.set_query("prost");
     let effects = dispatch(Action::TriggerDeepSearch, &mut app);
     assert!(
-        matches!(& effects[..], [Effect::DebounceSessionSearch { query, seq : 1 }] if
-        query == "prost"),
+        matches!(
+            &effects[..],
+            [Effect::DebounceSessionSearch { query, seq: 1 }] if query == "prost"
+        ),
         "unforced query must arm the debounce even with 3+ title hits, got {effects:?}"
     );
     assert!(
@@ -1642,8 +1696,10 @@ fn build_mode_query_arms_debounce_despite_title_hits_and_force_skips_it() {
     );
     let effects = dispatch(Action::ForceDeepSearch, &mut app);
     assert!(
-        matches!(& effects[..], [Effect::DeepSearchSessions { query, seq : 2 }] if query
-        == "prost"),
+        matches!(
+            &effects[..],
+            [Effect::DeepSearchSessions { query, seq: 2 }] if query == "prost"
+        ),
         "forced search must skip the debounce, got {effects:?}"
     );
 }
@@ -1691,8 +1747,10 @@ fn build_mode_debounce_expiry_searches_current_and_drops_stale() {
         &mut app,
     );
     assert!(
-        matches!(& effects[..], [Effect::DeepSearchSessions { query, seq : 1 }] if query
-        == "abc"),
+        matches!(
+            &effects[..],
+            [Effect::DeepSearchSessions { query, seq: 1 }] if query == "abc"
+        ),
         "current expiry must dispatch the deep search, got {effects:?}"
     );
     app.session_picker_state.set_query("abcd");
@@ -1736,8 +1794,10 @@ fn build_mode_modal_debounce_expiry_validates_modal_seq() {
         &mut app,
     );
     assert!(
-        matches!(& effects[..], [Effect::DeepSearchSessions { query, seq : 1 }] if query
-        == "abc"),
+        matches!(
+            &effects[..],
+            [Effect::DeepSearchSessions { query, seq: 1 }] if query == "abc"
+        ),
         "expiry must validate against the modal seq, got {effects:?}"
     );
 }
@@ -1817,8 +1877,10 @@ fn chat_mode_force_search_fetches_immediately_and_empty_query_unfilters() {
     app.session_picker_state.set_query("abc");
     let effects = dispatch(Action::ForceDeepSearch, &mut app);
     assert!(
-        matches!(& effects[..], [Effect::FetchSessionList { query : Some(q), seq : 1 }]
-        if q == "abc"),
+        matches!(
+            &effects[..],
+            [Effect::FetchSessionList { query: Some(q), seq: 1, .. }] if q == "abc"
+        ),
         "forced search must fetch without debouncing, got {effects:?}"
     );
     assert!(
@@ -1832,7 +1894,8 @@ fn chat_mode_force_search_fetches_immediately_and_empty_query_unfilters() {
             &effects[..],
             [Effect::FetchSessionList {
                 query: None,
-                seq: 2
+                seq: 2,
+                ..
             }]
         ),
         "cleared query must refetch the unfiltered list immediately (no debounce), got {effects:?}"
@@ -1860,8 +1923,10 @@ fn chat_mode_search_reads_modal_query_first() {
     }
     let effects = dispatch(Action::ForceDeepSearch, &mut app);
     assert!(
-        matches!(& effects[..], [Effect::FetchSessionList { query : Some(q), .. }] if q
-        == "modal-query"),
+        matches!(
+            &effects[..],
+            [Effect::FetchSessionList { query: Some(q), .. }] if q == "modal-query"
+        ),
         "modal query must win over the welcome picker's, got {effects:?}"
     );
 }
@@ -1877,6 +1942,7 @@ fn stale_session_list_responses_are_dropped() {
     let _ = dispatch(Action::ForceDeepSearch, &mut app);
     let _ = dispatch(
         Action::TaskComplete(TaskResult::SessionListLoaded {
+            scope: ListScope::Cwd,
             sessions: vec![make_conversation_entry("conv-stale-1")],
             partial: None,
             seq: 1,
@@ -1902,6 +1968,7 @@ fn stale_session_list_responses_are_dropped() {
     );
     let _ = dispatch(
         Action::TaskComplete(TaskResult::SessionListLoaded {
+            scope: ListScope::Cwd,
             sessions: vec![make_conversation_entry("conv-fresh-2")],
             partial: None,
             seq: 2,
@@ -1947,6 +2014,7 @@ fn modal_search_response_lands_and_stale_is_dropped() {
     let _ = dispatch(Action::ForceDeepSearch, &mut app);
     let _ = dispatch(
         Action::TaskComplete(TaskResult::SessionListLoaded {
+            scope: ListScope::Cwd,
             sessions: vec![make_conversation_entry("conv-hit-1")],
             partial: None,
             seq: 1,
@@ -1985,6 +2053,7 @@ fn modal_search_response_lands_and_stale_is_dropped() {
     let _ = dispatch(Action::ForceDeepSearch, &mut app);
     let _ = dispatch(
         Action::TaskComplete(TaskResult::SessionListLoaded {
+            scope: ListScope::Cwd,
             sessions: vec![make_conversation_entry("conv-stale-m")],
             partial: None,
             seq: 1,
@@ -2040,6 +2109,7 @@ fn modal_close_drops_in_flight_search_response() {
     );
     let _ = dispatch(
         Action::TaskComplete(TaskResult::SessionListLoaded {
+            scope: ListScope::Cwd,
             sessions: vec![make_conversation_entry("conv-late-1")],
             partial: None,
             seq,
@@ -2086,6 +2156,7 @@ fn modal_pick_drops_in_flight_search_response() {
     );
     let _ = dispatch(
         Action::TaskComplete(TaskResult::SessionListLoaded {
+            scope: ListScope::Cwd,
             sessions: vec![make_conversation_entry("conv-late-p")],
             partial: None,
             seq,
@@ -2130,6 +2201,7 @@ fn welcome_esc_drops_in_flight_fetch_response() {
     let _ = dispatch(Action::SessionPickerClosed, &mut app);
     let _ = dispatch(
         Action::TaskComplete(TaskResult::SessionListLoaded {
+            scope: ListScope::Cwd,
             sessions: vec![make_conversation_entry("conv-late-w")],
             partial: None,
             seq,
@@ -2141,6 +2213,77 @@ fn welcome_esc_drops_in_flight_fetch_response() {
         app.session_picker_entries.is_none(),
         "in-flight fetch must not repopulate the closed welcome picker"
     );
+}
+/// Build-mode sibling of the chat Esc test, pinning Esc-during-load: with the
+/// fast foreign lane landed (hidden by the Grok default → CTA) and the native
+/// fetch still in flight, Esc must really dismiss the picker — drop the
+/// loading flag (a lingering flag holds `show_picker` in a spinner limbo that
+/// ignores input) and stale the fetch so its late response cannot resurrect
+/// the picker.
+#[test]
+fn build_welcome_esc_during_load_dismisses_without_resurrection() {
+    use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+    let mut app = test_app();
+    assert!(!app.chat_mode);
+    let _ = dispatch(Action::FetchSessionList, &mut app);
+    let seq = app.session_picker_list_seq;
+    assert!(app.session_picker_loading);
+    let mut foreign = make_picker_entry("claude-1", "/repo");
+    foreign.source = "claude".into();
+    app.session_picker_entries = Some(vec![foreign]);
+    let esc = Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    let out = app.handle_input(&esc);
+    assert!(
+        matches!(
+            out,
+            crate::app::app_view::InputOutcome::Action(Action::SessionPickerClosed)
+        ),
+        "welcome Esc must surface SessionPickerClosed, got {out:?}"
+    );
+    assert!(
+        app.session_picker_entries.is_none(),
+        "Esc clears the welcome picker"
+    );
+    let _ = dispatch(Action::SessionPickerClosed, &mut app);
+    assert!(
+        !app.session_picker_loading,
+        "dismissal must end the loading limbo (`show_picker` keys off it)"
+    );
+    let _ = dispatch(
+        Action::TaskComplete(TaskResult::SessionListLoaded {
+            scope: ListScope::Cwd,
+            sessions: vec![make_picker_entry("native-late", "/repo")],
+            partial: None,
+            seq,
+            query: None,
+        }),
+        &mut app,
+    );
+    assert!(
+        app.session_picker_entries.is_none(),
+        "late native response must not resurrect the closed picker"
+    );
+}
+/// The spinner-only loading picker (nothing landed yet) still owns Esc: it
+/// must dismiss the picker instead of dead-keying into the menu it covers.
+#[test]
+fn build_welcome_esc_dismisses_spinner_only_loading_picker() {
+    use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+    let mut app = test_app();
+    let _ = dispatch(Action::FetchSessionList, &mut app);
+    assert!(app.session_picker_loading);
+    assert!(app.session_picker_entries.is_none());
+    let esc = Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    let out = app.handle_input(&esc);
+    assert!(
+        matches!(
+            out,
+            crate::app::app_view::InputOutcome::Action(Action::SessionPickerClosed)
+        ),
+        "Esc on the loading picker must close it, got {out:?}"
+    );
+    let _ = dispatch(Action::SessionPickerClosed, &mut app);
+    assert!(!app.session_picker_loading, "picker fully dismissed");
 }
 /// Build-mode canary: modal close must not bump the list seq — an in-flight
 /// plain fetch keeps its pre-existing land-after-close behavior.
@@ -2160,6 +2303,7 @@ fn build_mode_modal_close_does_not_invalidate_plain_fetch() {
     );
     let _ = dispatch(
         Action::TaskComplete(TaskResult::SessionListLoaded {
+            scope: ListScope::Cwd,
             sessions: vec![make_picker_entry("build-late-1", "/tmp/repo")],
             partial: None,
             seq,
@@ -2183,6 +2327,7 @@ fn zero_hit_search_shows_empty_list_without_toast() {
     let _ = dispatch(Action::ForceDeepSearch, &mut app);
     let _ = dispatch(
         Action::TaskComplete(TaskResult::SessionListLoaded {
+            scope: ListScope::Cwd,
             sessions: vec![],
             partial: None,
             seq: 1,
@@ -2204,6 +2349,7 @@ fn zero_hit_search_shows_empty_list_without_toast() {
     let _ = dispatch(Action::FetchSessionList, &mut app);
     let _ = dispatch(
         Action::TaskComplete(TaskResult::SessionListLoaded {
+            scope: ListScope::Cwd,
             sessions: vec![],
             partial: None,
             seq: 2,
@@ -2388,6 +2534,7 @@ fn build_mode_list_response_preserves_deep_search_spinner() {
     assert!(app.session_picker_content_loading, "deep search in flight");
     let _ = dispatch(
         Action::TaskComplete(TaskResult::SessionListLoaded {
+            scope: ListScope::Cwd,
             sessions: vec![make_picker_entry("local-1", "/r")],
             partial: None,
             seq: app.session_picker_list_seq,
@@ -2429,7 +2576,8 @@ fn build_mode_rapid_plain_fetches_keep_last_write_wins() {
                 &effects[..],
                 [Effect::FetchSessionList {
                     query: None,
-                    seq: 0
+                    seq: 0,
+                    ..
                 }]
             ),
             "Build-mode plain fetch must not bump the seq, got {effects:?}"
@@ -2441,6 +2589,7 @@ fn build_mode_rapid_plain_fetches_keep_last_write_wins() {
     );
     let _ = dispatch(
         Action::TaskComplete(TaskResult::SessionListLoaded {
+            scope: ListScope::Cwd,
             sessions: vec![make_picker_entry("build-first", "/r")],
             partial: None,
             seq: 0,
@@ -2457,6 +2606,7 @@ fn build_mode_rapid_plain_fetches_keep_last_write_wins() {
     );
     let _ = dispatch(
         Action::TaskComplete(TaskResult::SessionListLoaded {
+            scope: ListScope::Cwd,
             sessions: vec![make_picker_entry("build-second", "/r")],
             partial: None,
             seq: 0,
@@ -2486,7 +2636,8 @@ fn plain_picker_fetch_carries_no_query_and_bumps_seq() {
             &effects[..],
             [Effect::FetchSessionList {
                 query: None,
-                seq: 2
+                seq: 2,
+                ..
             }]
         ),
         "picker fetch must be unfiltered and supersede the search, got {effects:?}"

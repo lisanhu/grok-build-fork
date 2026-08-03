@@ -12,14 +12,15 @@ use super::queue::{
 use super::router::dispatch;
 use super::session::fork::open_project_question;
 use super::session::lifecycle::skip_picker_and_create_session;
-use super::voice::voice_stop_on_submit;
-use crate::app::actions::{Action, Effect};
-use crate::app::agent::{AgentId, AgentState};
+use super::voice::{merge_prompt_with_voice_interim, voice_stop_on_submit};
+use crate::app::actions::{Action, DoctorFixTarget, Effect};
+use crate::app::agent::{AgentCommand, AgentId, AgentState};
 use crate::app::agent_view::AgentView;
 use crate::app::app_view::{ActiveView, AppView};
 use crate::notifications::{NotificationEvent, NotificationEventKind};
 use crate::scrollback::block::RenderBlock;
 use crate::scrollback::blocks::SessionEvent;
+use crate::slash::command::DoctorRequest;
 use agent_client_protocol as acp;
 use xai_grok_telemetry::session_ctx::log_event;
 
@@ -52,6 +53,118 @@ pub(crate) fn dispatch_initial_prompt(app: &mut AppView, prompt: String) -> Vec<
     }
     effects.extend(dispatch(Action::SendPrompt(prompt), app));
     effects
+}
+
+pub(super) fn collect_live_doctor_report_for_terminal(
+    app: &AppView,
+    agent_id: AgentId,
+    terminal: &crate::terminal::TerminalContext,
+) -> Option<crate::diagnostics::DiagnosticReport> {
+    let agent = app.agents.get(&agent_id)?;
+    let mut report = crate::slash::commands::doctor::DoctorCommand::report_for_terminal(
+        terminal,
+        app.screen_mode,
+        crate::diagnostics::TuiRuntimeRequest {
+            workspace: &agent.session.cwd,
+            notification_method: app.notification_service.config().method,
+            notification_protocol: app.notification_service.protocol(),
+            notification_condition: app.notification_service.config().condition,
+        },
+    );
+    if crate::app::voice_mode_enabled() {
+        crate::diagnostics::apply_voice_probe(&mut report, true);
+    }
+    Some(report)
+}
+
+fn doctor_fix_target(agent: &AgentView) -> DoctorFixTarget {
+    DoctorFixTarget {
+        agent_id: agent.session.id,
+        session_id: agent.session.session_id.clone(),
+        session_binding_epoch: agent.session_binding_epoch,
+        cwd: agent.session.cwd.clone(),
+    }
+}
+
+pub(super) fn dispatch_doctor(request: DoctorRequest, app: &mut AppView) -> Vec<Effect> {
+    let ActiveView::Agent(agent_id) = app.active_view else {
+        return vec![];
+    };
+    let terminal = crate::terminal::terminal_context().clone();
+    let Some(report) = collect_live_doctor_report_for_terminal(app, agent_id, &terminal) else {
+        return vec![];
+    };
+
+    match request {
+        DoctorRequest::Report => {
+            if let Some(agent) = app.agents.get_mut(&agent_id) {
+                agent.scrollback.push_block(RenderBlock::system(
+                    crate::diagnostics::format_doctor(&report),
+                ));
+            }
+        }
+        DoctorRequest::ListFixes | DoctorRequest::Fix(_) => {
+            let Some(agent) = app.agents.get(&agent_id) else {
+                return vec![];
+            };
+            let target = doctor_fix_target(agent);
+            return vec![Effect::PlanDoctorFix {
+                target,
+                report: Box::new(report),
+                terminal,
+                request,
+            }];
+        }
+    }
+    vec![]
+}
+
+pub(super) fn open_doctor_fix_question(
+    app: &mut AppView,
+    target: DoctorFixTarget,
+    plan: Box<crate::diagnostics::FixPlan>,
+) {
+    use crate::views::question_view::{LocalQuestionKind, QuestionViewState};
+    use xai_grok_tools::implementations::grok_build::ask_user_question::{
+        Question, QuestionOption,
+    };
+
+    let Some(agent) = app.agents.get_mut(&target.agent_id) else {
+        return;
+    };
+    if agent.question_view.is_some() {
+        agent.scrollback.push_block(RenderBlock::system(
+            "Close the current question before applying this fix.",
+        ));
+        return;
+    }
+    let preview = crate::diagnostics::format_fix_preview(&plan);
+    let question = Question {
+        question: "Apply this fix?".to_owned(),
+        options: vec![
+            QuestionOption {
+                label: "Apply".to_owned(),
+                description: "Make the changes shown above.".to_owned(),
+                preview: Some(preview),
+                id: None,
+            },
+            QuestionOption {
+                label: "Cancel".to_owned(),
+                description: "Do not change the configuration.".to_owned(),
+                preview: None,
+                id: None,
+            },
+        ],
+        multi_select: Some(false),
+        id: None,
+    };
+    let stashed = agent.prompt.stash();
+    agent.question_view = Some(
+        QuestionViewState::new("doctor-fix".to_owned(), vec![question], stashed)
+            .with_local_kind(LocalQuestionKind::DoctorFix { target, plan })
+            .with_no_freeform(),
+    );
+    agent.prompt.set_text("");
 }
 
 pub(super) fn dispatch_send_prompt(app: &mut AppView, text: String) -> Vec<Effect> {
@@ -152,14 +265,7 @@ pub(in crate::app) fn show_small_screen_tip(app: &mut AppView) {
     }
 }
 
-/// Show the one-shot "Over SSH? Run `grok wrap ssh <host>` locally…" hint at
-/// the first stable agent-view draw of an unwrapped SSH session (environment
-/// gates live in `AppView::maybe_trigger_ssh_wrap_tip`). Gated by the per-tip
-/// `contextual_hints.ssh_wrap` gate (default ON). Seen-gated in-memory via
-/// `app.tip_seen_counts`; nothing persists to disk.
-///
-/// Called directly from the draw-path trigger — not routed as an `Action`,
-/// so it returns `()` and "no effects from draw" holds structurally.
+/// Show the existing one-shot SSH discovery tip, redirected to `/doctor`.
 pub(in crate::app) fn show_ssh_wrap_tip(app: &mut AppView) {
     if !app.contextual_hints.ssh_wrap {
         return;
@@ -170,7 +276,6 @@ pub(in crate::app) fn show_ssh_wrap_tip(app: &mut AppView) {
     let Some(agent) = app.agents.get_mut(&id) else {
         return;
     };
-    // Impression only when the tip actually takes the slot (mirrors undo/plan).
     if agent.show_ephemeral_tip(
         crate::tips::ssh_wrap::ssh_wrap_tip(),
         &mut app.tip_seen_counts,
@@ -332,13 +437,17 @@ pub(super) fn dispatch_send_prompt_inner(
     // no intervening key (mouse send, follow-up chip click `SubmitFollowUp`,
     // `SendSlashCommandPreservingDraft`) would otherwise leave a stale arm
     // (e.g. an idle-Esc `ClearPrompt`) that shadows the next Esc — firing stale
-    // ClearPrompt|Rewind instead of the mid-turn swallow until TTL. Cleared in
+    // ClearPrompt|Rewind instead of the mid-turn Esc policy until TTL. Cleared in
     // the common funnel so every submit path is covered, before any early-return
     // guard below.
     app.pending_action = None;
-    // Releases the mic and drops the recording target so a late in-flight final
-    // can't refill the prompt the user just sent.
-    voice_stop_on_submit(app);
+    // Promote interim + hard-reset; merge only when consuming the composer.
+    let interim = voice_stop_on_submit(app);
+    let text = if consume_input {
+        merge_prompt_with_voice_interim(text, interim)
+    } else {
+        text
+    };
 
     if app.reconnect_pending {
         app.show_toast("Reconnecting, please wait...");
@@ -358,6 +467,7 @@ pub(super) fn dispatch_send_prompt_inner(
     };
     // Capture app-level fields before the mut-borrow on `agent`.
     let coding_data_sharing_opt_out_from_app = app.coding_data_retention_opt_out;
+    let coding_data_sharing_lock_from_app = app.coding_data_sharing_lock();
     let show_tips_from_app = app.show_tips;
     let auto_update_from_app = app.auto_update;
     let respect_manual_folds_from_app = app.appearance.scrollback.scroll.respect_manual_folds;
@@ -367,6 +477,7 @@ pub(super) fn dispatch_send_prompt_inner(
     // shown after the agent borrow ends so we can re-enter via the tip helper.
     let mut tip_send_now_after_queue = false;
     let voice_stt_language_from_app = app.voice_config.language.clone();
+    let scheduler_background_loops_seed = app.scheduler_background_loops_seed;
     let login_method_id_from_app = app.login_method_id.as_ref().map(|id| id.0.to_string());
     let Some(agent) = app.agents.get_mut(&id) else {
         return vec![];
@@ -439,6 +550,8 @@ pub(super) fn dispatch_send_prompt_inner(
                 session_id: agent.session.session_id.as_ref(),
                 bundle_state: &app.bundle_state,
                 screen_mode: app.screen_mode,
+                billing_surface_visible: app.usage_visible,
+                usage_command_visible: !app.has_external_auth_provider,
                 // PAGER-owned snapshot for slash commands.
                 pager_state: crate::settings::PagerLocalSnapshot {
                     multiline_mode: agent.multiline_mode,
@@ -453,6 +566,7 @@ pub(super) fn dispatch_send_prompt_inner(
                         .map(|(id, info)| (info.name.clone(), id.clone()))
                         .collect(),
                     coding_data_sharing_opt_out: coding_data_sharing_opt_out_from_app,
+                    coding_data_sharing_lock: coding_data_sharing_lock_from_app,
                     // Prefer optimistic pending over confirmed active.
                     plan_mode_active: agent.plan_mode_pending.unwrap_or(agent.plan_mode_active),
                     show_tips: show_tips_from_app,
@@ -463,6 +577,11 @@ pub(super) fn dispatch_send_prompt_inner(
                     auto_mode_gate: auto_mode_gate_from_app,
                     ask_user_question_timeout_enabled: ask_user_question_timeout_enabled_from_app,
                     voice_stt_language: voice_stt_language_from_app,
+                    // This session's own value (what its fires will actually
+                    // do), seed only until the session response lands.
+                    scheduler_background_loops: agent
+                        .scheduler_background_loops
+                        .unwrap_or(scheduler_background_loops_seed),
                 },
             };
 
@@ -489,15 +608,15 @@ pub(super) fn dispatch_send_prompt_inner(
                     });
                 }
                 if let Some(command) = command {
-                    if ctx.screen_mode.is_minimal() && !command.available_in_minimal() {
-                        // Central minimal gate: commands that drive the deleted
-                        // fullscreen pane / dashboard (/find, /dashboard, …)
-                        // have nothing to act on in scrollback-native mode.
-                        // Surface a friendly system block instead of running them.
-                        CommandResult::Message(format!(
-                            "/{} is not available in minimal mode",
-                            invocation.token
-                        ))
+                    // Central screen-mode gate. Such a command is already
+                    // filtered out of every completion surface, but it stays
+                    // resolvable so a fully-typed invocation earns a hint that
+                    // names the way out instead of leaking to the model.
+                    if let Some(refusal) = command
+                        .mode_support()
+                        .refusal(invocation.token, ctx.screen_mode)
+                    {
+                        CommandResult::Message(refusal)
                     } else {
                         agent
                             .prompt
@@ -538,11 +657,24 @@ pub(super) fn dispatch_send_prompt_inner(
                 agent.scrollback.push_block(RenderBlock::system(msg));
                 return vec![];
             }
+            CommandResult::Doctor(request) => {
+                if consume_input {
+                    agent.prompt.set_text("");
+                }
+                return dispatch_doctor(request, app);
+            }
             CommandResult::Action(Action::ExitSession) => {
                 if consume_input {
                     agent.prompt.set_text("");
                 }
                 return dispatch(Action::ExitSession, app);
+            }
+            CommandResult::Action(Action::EditPromptExternal) => {
+                // Typed slash input occupies the composer; the palette route preserves an existing draft.
+                if consume_input {
+                    agent.prompt.set_text("");
+                }
+                return dispatch(Action::EditPromptExternal, app);
             }
             CommandResult::Action(action) => {
                 if consume_input {
@@ -722,7 +854,6 @@ pub(super) fn dispatch_send_prompt_inner(
 
             if parked_sendable_wait && !hold_behind_existing_queue {
                 agent.arm_send_now_expectation(prompt_id.clone());
-                agent.suppress_parked_marker_on_interject();
             }
 
             if consume_input {
@@ -1145,12 +1276,17 @@ pub(super) fn handle_prompt_response(
         if credit_limit_blocked {
             agent.credit_limit_stashed_prompt = agent.session.in_flight_prompt.clone();
         }
-        // Likewise, stash the prompt from a turn that failed on an
-        // expired login (401 / re-auth). The AuthComplete handler
-        // auto-resubmits it after a successful mid-session re-auth.
-        // A non-rewindable turn (None) must not clobber an earlier stash.
-        if reauth_prompted && let Some(prompt) = agent.session.in_flight_prompt.as_ref() {
-            agent.reauth_stashed_prompt = Some(prompt.clone());
+        // Stash for AuthComplete after 401. Prefer in_flight; fall back to
+        // compact_held (cleared for cancel-rewind during auto-compact). Skip if both None.
+        if reauth_prompted {
+            let held = agent
+                .session
+                .in_flight_prompt
+                .clone()
+                .or_else(|| agent.session.compact_held_prompt.clone());
+            if let Some(prompt) = held {
+                agent.reauth_stashed_prompt = Some(prompt);
+            }
         }
 
         // qtrace: turn end on this client. This clears current_prompt_id
@@ -1422,7 +1558,7 @@ pub(super) fn handle_prompt_response(
             if response_pid.as_deref() != Some(p.prompt_id.as_str())
                 && agent.should_adopt_running_prompt(&p.prompt_id)
             {
-                apply_turn_start_shim(agent, p.prompt_id, p.text, &p.kind)
+                apply_turn_start_shim(agent, p.prompt_id, p.text, &p.kind, p.combined_texts)
             } else {
                 agent.discard_pending_adoption_updates(&p.prompt_id);
                 None
@@ -1478,10 +1614,23 @@ pub(super) fn handle_compact_complete(
     result: Result<(), String>,
 ) -> Vec<Effect> {
     if let Some(agent) = app.agents.get_mut(&agent_id) {
-        // Defensive: only process if we're still in CommandRunning state.
-        // This guards against state machine bugs or future cancellation support.
-        if !matches!(agent.session.state, AgentState::CommandRunning { .. }) {
-            tracing::debug!("Ignoring CompactComplete (not in CommandRunning state)");
+        // Defensive: only process if we're still in a compact command state.
+        let was_cancelling = matches!(
+            agent.session.state,
+            AgentState::CommandCancelling {
+                command: AgentCommand::Compact,
+            }
+        );
+        if !matches!(
+            agent.session.state,
+            AgentState::CommandRunning {
+                command: AgentCommand::Compact,
+                ..
+            } | AgentState::CommandCancelling {
+                command: AgentCommand::Compact,
+            }
+        ) {
+            tracing::debug!("Ignoring CompactComplete (not in compact command state)");
             return vec![];
         }
 
@@ -1494,6 +1643,11 @@ pub(super) fn handle_compact_complete(
                     SessionEvent::CompactCompleted {
                         elapsed: elapsed.unwrap_or_default(),
                     },
+                ));
+            }
+            Err(err) if was_cancelling || err.contains("compact cancelled") => {
+                agent.scrollback.push_block(RenderBlock::session_event(
+                    SessionEvent::CompactionCancelled,
                 ));
             }
             Err(err) => {
